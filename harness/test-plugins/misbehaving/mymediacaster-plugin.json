@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 1,
+  "id": "com.mymediacaster.test.misbehaving",
+  "name": "Misbehaving test plugin",
+  "description": "For testing the host's watchdog: it freezes, grabs memory or floods messages on request. Never ship this.",
+  "version": "1.0.0",
+  "author": "myMediaCaster",
+  "license": "MIT",
+  "entry": "index.html",
+  "types": ["converter"],
+  "category": "document",
+  "interface": "mmc.document-converter/1",
+  "handles": { "extensions": ["bad"], "mimeTypes": [] },
+  "outputs": ["image/png"]
+}

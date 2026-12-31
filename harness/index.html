@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>myMediaCaster plugin harness</title>
+  <style>
+    :root { --line: #ddd; --muted: #666; --ok: #2e7d32; --bad: #c62828; --accent: #0288d1; }
+    body { font: 14px/1.45 Roboto, system-ui, sans-serif; margin: 0; color: #222; background: #f6f7f8; }
+    header { background: #263238; color: #fff; padding: 12px 20px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    header h1 { font-size: 17px; font-weight: 500; margin: 0 16px 0 0; }
+    header input[type=url] { flex: 1; min-width: 280px; padding: 7px 10px; border-radius: 6px; border: 0; font: inherit; }
+    button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+    header button { border: 0; background: var(--accent); color: #fff; }
+    main { display: grid; grid-template-columns: 340px 1fr; gap: 16px; padding: 16px; }
+    .card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; }
+    .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 10px; }
+    dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; } dt { color: var(--muted); } dd { margin: 0; word-break: break-all; }
+    .status { font-weight: 500; } .status.ready { color: var(--ok); } .status.disabled, .status.failed { color: var(--bad); }
+    #checks li { list-style: none; margin: 2px 0; } #checks { padding: 0; margin: 0; }
+    #checks .ok::before { content: '✔ '; color: var(--ok); } #checks .bad::before { content: '✘ '; color: var(--bad); }
+    #drop { border: 2px dashed #b0bec5; border-radius: 10px; padding: 24px; text-align: center; color: var(--muted); background: #fff; }
+    #drop.over { border-color: var(--accent); background: #e1f5fe; }
+    #pages { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 12px; margin-top: 16px; }
+    .pg { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 8px; text-align: center; cursor: pointer; font-size: 12px; color: var(--muted); }
+    .pg img { width: 100%; aspect-ratio: 3/4; object-fit: contain; background: #eceff1; display: block; margin-bottom: 4px; }
+    #big { margin-top: 16px; text-align: center; } #big img { max-width: 100%; box-shadow: 0 4px 24px rgba(0,0,0,.2); background: #fff; }
+    #log { font: 12px/1.4 ui-monospace, Consolas, monospace; white-space: pre-wrap; max-height: 260px; overflow: auto; color: #37474f; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Plugin harness</h1>
+    <input type="url" id="manifestUrl" placeholder="Manifest URL, e.g. http://localhost:8800/mymediacaster-plugin.json">
+    <button id="load">Load plugin</button>
+  </header>
+  <main>
+    <div>
+      <div class="card"><h2>Plugin</h2>
+        <dl>
+          <dt>Name</dt><dd id="pName">–</dd>
+          <dt>Version</dt><dd id="pVersion">–</dd>
+          <dt>Interface</dt><dd id="pInterface">–</dd>
+          <dt>Handles</dt><dd id="pHandles">–</dd>
+          <dt>Origin</dt><dd id="pOrigin">–</dd>
+          <dt>Status</dt><dd><span id="pStatus" class="status">–</span></dd>
+          <dt>Heartbeat</dt><dd id="pBeat">–</dd>
+          <dt>Memory</dt><dd id="pMem">–</dd>
+          <dt>Calls</dt><dd id="pCalls">–</dd>
+        </dl>
+        <div class="row">
+          <button id="restart">Restart</button>
+          <button id="enable">Turn back on</button>
+          <button id="freeze" title="Asks the plugin to call a method that doesn't exist, then checks errors come back">Error check</button>
+        </div>
+      </div>
+      <div class="card"><h2>Contract checks</h2><ul id="checks"><li>Load a plugin and open a file.</li></ul></div>
+      <div class="card"><h2>Log</h2><div id="log"></div></div>
+    </div>
+    <div>
+      <div id="drop">Drop a file here, or <input type="file" id="file"></div>
+      <div id="pages"></div>
+      <div id="big"></div>
+    </div>
+  </main>
+  <script type="module">
+    import { PluginHost, documentConverterFor, handlesFile } from '../mmc-host.js';
+
+    const $ = (id) => document.getElementById(id);
+    const logEl = $('log');
+    const log = (m) => { logEl.textContent += `${new Date().toISOString().slice(11, 23)} ${m}\n`; logEl.scrollTop = 1e9; };
+    const host = new PluginHost({
+      hostName: 'myMediaCaster plugin harness', hostVersion: '1.0.0', log,
+      storage: sessionStorage,
+      onMisbehave: (p, reason) => log(`!! ${p.name} turned off: ${reason}`),
+      onStatus: () => show()
+    });
+    let plugin = null, conv = null, doc = null;
+    window.harness = { host, get plugin() { return plugin; }, get doc() { return doc; }, results: [] };
+
+    function show() {
+      if (!plugin) return;
+      const m = plugin.manifest;
+      $('pName').textContent = m.name; $('pVersion').textContent = m.version; $('pInterface').textContent = m.interface;
+      $('pHandles').textContent = [...m.handles.extensions.map((x) => '.' + x), ...m.handles.mimeTypes].join(', ');
+      $('pOrigin').textContent = new URL(m.entry).origin;
+      $('pStatus').textContent = plugin.status + (plugin.reason ? ` (${plugin.reason})` : '');
+      $('pStatus').className = 'status ' + plugin.status;
+      $('pBeat').textContent = plugin.stats.latencyMs == null ? '–' : `${plugin.stats.latencyMs} ms`;
+      $('pMem').textContent = plugin.stats.memoryMB == null ? 'not reported' : `${plugin.stats.memoryMB} MB`;
+      $('pCalls').textContent = `${plugin.stats.calls} (${plugin.stats.timeouts.length} timed out)`;
+    }
+    setInterval(show, 1000);
+
+    const checks = [];
+    const check = (name, ok, detail = '') => {
+      checks.push({ name, ok, detail });
+      window.harness.results.push({ name, ok, detail });
+      $('checks').innerHTML = checks.map((c) => `<li class="${c.ok ? 'ok' : 'bad'}">${c.name}${c.detail ? ` <small>(${c.detail})</small>` : ''}</li>`).join('');
+    };
+
+    async function loadPlugin(url) {
+      checks.length = 0; $('pages').innerHTML = ''; $('big').innerHTML = '';
+      try {
+        plugin = await host.add(url);
+        conv = documentConverterFor(plugin);
+        check('Manifest is valid', true, plugin.id);
+        const t0 = performance.now();
+        await plugin.start();
+        check('Starts and connects', true, `${Math.round(performance.now() - t0)} ms, SDK ${plugin.sdkVersion}`);
+        check('Says which methods it has', ['open', 'pageSize', 'render', 'thumbnail', 'close'].every((x) => plugin.methods.includes(x)), plugin.methods.join(', '));
+        show();
+      } catch (e) {
+        check('Loads', false, e.message);
+        log(e.message);
+      }
+    }
+
+    async function openFile(file) {
+      if (!plugin) return log('Load a plugin first');
+      checks.splice(3); $('pages').innerHTML = ''; $('big').innerHTML = '';
+      check(`Handles ${file.name}`, handlesFile(plugin.manifest, file), file.type || 'no MIME type');
+      try {
+        if (doc && doc.close) await doc.close();
+        let t0 = performance.now();
+        doc = await conv.open(file);
+        check('open() gives a page count', Number.isInteger(doc.pageCount) && doc.pageCount > 0, `${doc.pageCount} pages in ${Math.round(performance.now() - t0)} ms${doc.title ? `, "${doc.title}"` : ''}`);
+        const size = await doc.pageSize(0);
+        check('pageSize() gives a size', size.width > 0 && size.height > 0, `${size.width}×${size.height}`);
+        t0 = performance.now();
+        const big = await doc.render(0, { maxWidth: 1600, maxHeight: 1600 });
+        const bmp = await createImageBitmap(big);
+        check('render() fits the box', bmp.width <= 1600 && bmp.height <= 1600 && Math.max(bmp.width, bmp.height) >= 1590,
+          `${bmp.width}×${bmp.height} ${big.type}, ${Math.round(big.size / 1024)} KB in ${Math.round(performance.now() - t0)} ms`);
+        check('render() gives the asked type', big.type === 'image/png', big.type);
+        $('big').innerHTML = `<img src="${URL.createObjectURL(big)}" alt="Page 1">`;
+        const bad = await doc.render(doc.pageCount + 5, {}).then(() => false, (e) => e.code === 'no-page');
+        check('A page that doesn\'t exist is an error', bad);
+        t0 = performance.now();
+        for (let i = 0; i < doc.pageCount; i++) {
+          const el = document.createElement('div');
+          el.className = 'pg';
+          el.innerHTML = `<img alt=""><div>Page ${i + 1}</div>`;
+          el.onclick = async () => { $('big').innerHTML = `<img src="${URL.createObjectURL(await doc.render(i, { maxWidth: 1600, maxHeight: 1600 }))}">`; };
+          $('pages').append(el);
+          doc.thumbnail(i, { maxWidth: 200, maxHeight: 260 }).then((b) => { el.querySelector('img').src = URL.createObjectURL(b); });
+        }
+        await doc.thumbnail(doc.pageCount - 1, { maxWidth: 200, maxHeight: 260 });
+        check('Thumbnails for every page', true, `${doc.pageCount} in ${Math.round(performance.now() - t0)} ms`);
+      } catch (e) {
+        check('Opens the file', false, e.message);
+        log(e.stack || e.message);
+      }
+    }
+
+    $('load').onclick = () => loadPlugin($('manifestUrl').value.trim());
+    $('restart').onclick = () => plugin && (plugin.stop(), plugin.start());
+    $('enable').onclick = () => plugin && plugin.setEnabled(true);
+    $('freeze').onclick = async () => {
+      if (!plugin) return;
+      const err = await plugin.call('noSuchMethod').then(() => null, (e) => e);
+      check('Unknown methods come back as errors', !!err && err.code === 'no-method', err && err.message);
+    };
+    $('file').onchange = (e) => e.target.files[0] && openFile(e.target.files[0]);
+    const drop = $('drop');
+    drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+    drop.ondragleave = () => drop.classList.remove('over');
+    drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) openFile(e.dataTransfer.files[0]); };
+    window.harness.openFile = openFile;
+    window.harness.loadPlugin = loadPlugin;
+
+    const q = new URLSearchParams(location.search).get('manifest');
+    if (q) { $('manifestUrl').value = q; loadPlugin(q); }
+  </script>
+</body>
+</html>
