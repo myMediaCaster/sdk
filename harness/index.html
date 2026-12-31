@@ -33,7 +33,7 @@
 <body>
   <header>
     <h1>Plugin harness</h1>
-    <input type="url" id="manifestUrl" placeholder="Manifest URL, e.g. http://localhost:8800/mymediacaster-plugin.json">
+    <input type="url" id="pluginUrl" placeholder="Plugin URL, e.g. http://127.0.0.1:8800/">
     <button id="load">Load plugin</button>
   </header>
   <main>
@@ -72,8 +72,8 @@
     const logEl = $('log');
     const log = (m) => { logEl.textContent += `${new Date().toISOString().slice(11, 23)} ${m}\n`; logEl.scrollTop = 1e9; };
     const host = new PluginHost({
-      hostName: 'myMediaCaster plugin harness', hostVersion: '1.0.0', log,
-      storage: sessionStorage,
+      hostName: 'myMediaCaster plugin harness', hostVersion: '1.1.0', log,
+      storage: sessionStorage, storageKey: 'mmc.harness.plugins',
       onMisbehave: (p, reason) => log(`!! ${p.name} turned off: ${reason}`),
       onStatus: () => show()
     });
@@ -85,7 +85,7 @@
       const m = plugin.manifest;
       $('pName').textContent = m.name; $('pVersion').textContent = m.version; $('pInterface').textContent = m.interface;
       $('pHandles').textContent = [...m.handles.extensions.map((x) => '.' + x), ...m.handles.mimeTypes].join(', ');
-      $('pOrigin').textContent = new URL(m.entry).origin;
+      $('pOrigin').textContent = plugin.origin;
       $('pStatus').textContent = plugin.status + (plugin.reason ? ` (${plugin.reason})` : '');
       $('pStatus').className = 'status ' + plugin.status;
       $('pBeat').textContent = plugin.stats.latencyMs == null ? '–' : `${plugin.stats.latencyMs} ms`;
@@ -104,12 +104,15 @@
     async function loadPlugin(url) {
       checks.length = 0; $('pages').innerHTML = ''; $('big').innerHTML = '';
       try {
-        plugin = await host.add(url);
-        conv = documentConverterFor(plugin);
-        check('Manifest is valid', true, plugin.id);
+        if (plugin) plugin.stop();
         const t0 = performance.now();
+        const info = await host.probe(url); // what the app does when you add a plugin: load it, ask what it is
+        check('Answers as a plugin, with a valid manifest', true, `${info.manifest.id} ${info.manifest.version}, SDK ${info.sdk}, ${Math.round(performance.now() - t0)} ms`);
+        plugin = host.install(info.url, info.manifest);
+        conv = documentConverterFor(plugin);
+        const t1 = performance.now();
         await plugin.start();
-        check('Starts and connects', true, `${Math.round(performance.now() - t0)} ms, SDK ${plugin.sdkVersion}`);
+        check('Starts and connects', true, `${Math.round(performance.now() - t1)} ms`);
         check('Says which methods it has', ['open', 'pageSize', 'render', 'thumbnail', 'close'].every((x) => plugin.methods.includes(x)), plugin.methods.join(', '));
         show();
       } catch (e) {
@@ -155,7 +158,7 @@
       }
     }
 
-    $('load').onclick = () => loadPlugin($('manifestUrl').value.trim());
+    $('load').onclick = () => loadPlugin($('pluginUrl').value.trim());
     $('restart').onclick = () => plugin && (plugin.stop(), plugin.start());
     $('enable').onclick = () => plugin && plugin.setEnabled(true);
     $('freeze').onclick = async () => {
@@ -171,8 +174,8 @@
     window.harness.openFile = openFile;
     window.harness.loadPlugin = loadPlugin;
 
-    const q = new URLSearchParams(location.search).get('manifest');
-    if (q) { $('manifestUrl').value = q; loadPlugin(q); }
+    const q = new URLSearchParams(location.search).get('plugin');
+    if (q) { $('pluginUrl').value = q; loadPlugin(q); }
   </script>
 </body>
 </html>

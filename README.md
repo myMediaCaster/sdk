@@ -16,30 +16,15 @@ The reference plugin is the [PDF viewer](https://github.com/myMediaCaster/pdf-pl
 | `mmc-host.js` | The app (and the harness): loads plugins, connects, watches them |
 | `interfaces/document-converter.md` | The interface: manifest, methods, events, limits |
 | `types/mmc.d.ts` | TypeScript types for both sides |
-| `harness/` | A test page: load your plugin, drop a file, see every page and the contract checks |
+| `harness/` | A test page: load your plugin, drop a file, see every page and the contract checks. `test-plugins/` has a misbehaving and a hostile plugin |
 | `tools/dev-server.mjs` | A static server with CORS, for working locally |
 
 ## Build your first plugin (10 minutes)
 
-A plain-text viewer: each page is 40 lines of the file.
+A plain-text viewer: each page is 40 lines of the file. A plugin is one web page; it describes itself in code (no
+manifest file, no CORS), so it can be hosted anywhere that serves https.
 
-**1. `mymediacaster-plugin.json`**
-
-```json
-{
-  "manifestVersion": 1,
-  "id": "com.example.text",
-  "name": "Text files",
-  "version": "1.0.0",
-  "entry": "index.html",
-  "interface": "mmc.document-converter/1",
-  "category": "document",
-  "handles": { "extensions": ["txt", "log"], "mimeTypes": ["text/plain"] },
-  "outputs": ["image/png"]
-}
-```
-
-**2. `index.html`**
+**`index.html`**
 
 ```html
 <!doctype html>
@@ -48,6 +33,13 @@ A plain-text viewer: each page is 40 lines of the file.
   import { MMC, canvasToBlob, fitBox } from './sdk/mmc-plugin.js';
 
   MMC.documentConverter({
+    manifest: {
+      id: 'com.example.text',
+      name: 'Text files',
+      version: '1.0.0',
+      handles: { extensions: ['txt', 'log'], mimeTypes: ['text/plain'] },
+      outputs: ['image/png']
+    },
     async open(file) {
       const lines = (await file.text()).split('\n');
       const pages = [];
@@ -73,23 +65,25 @@ A plain-text viewer: each page is 40 lines of the file.
 </script>
 ```
 
-Copy `mmc-plugin.js` into your project's `sdk/` folder (later it will also be served from `sdk.mymediacaster.com`).
+Copy `mmc-plugin.js` into your project's `sdk/` folder.
 
-**3. Run it**
+**Run it**
 
 ```sh
-node path/to/sdk/tools/dev-server.mjs . 8800        # your plugin, with CORS
+node path/to/sdk/tools/dev-server.mjs . 8800        # your plugin (any static server works)
 node path/to/sdk/tools/dev-server.mjs path/to/sdk 8801
 ```
 
-Open `http://localhost:8801/harness/?manifest=http://127.0.0.1:8800/mymediacaster-plugin.json`, drop a `.txt` file
-in, and check that every contract check is green.
+- Open `http://localhost:8801/harness/?plugin=http://127.0.0.1:8800/`, drop a `.txt` file in, and check that every
+  contract check is green.
+- Use `127.0.0.1` for the plugin while the page is on `localhost`: they're different sites, as in production, so the
+  plugin gets its own process.
 
-**4. Try it in the app.** Open myMediaCaster with `?plugin=http://127.0.0.1:8800/mymediacaster-plugin.json` (only
-localhost URLs are accepted this way), add a `.txt` file and press Cast: the pages show on the TV.
+**Try it in the app.** In Settings → Plugins, add `http://127.0.0.1:8800/`. Or open the app with
+`?plugin=http://127.0.0.1:8800/`, which loads it for that visit only and is accepted only for localhost addresses.
+Add a `.txt` file and press Cast: the pages show on the TV.
 
-**5. Publish** anywhere static with https and CORS (GitHub Pages works as it is). Users add it in **Settings →
-Plugins** with your manifest URL.
+**Publish** it anywhere static with https. GitHub Pages works: users add `https://you.github.io/text-plugin/`.
 
 ## The plugin side: `mmc-plugin.js`
 
@@ -98,6 +92,7 @@ import { MMC } from './sdk/mmc-plugin.js';
 
 // A document converter: you write open(); the SDK numbers documents, checks page numbers, closes them.
 MMC.documentConverter({
+  manifest,                                     // see interfaces/document-converter.md
   async open(file, { progress }) {
     return { pageCount, title, pageSize(i), render(i, box), thumbnail?(i, box), close?() };
   }
@@ -105,7 +100,7 @@ MMC.documentConverter({
 
 // Any other interface: your own methods, properties and events.
 const plugin = MMC.plugin({
-  interface: 'mmc.document-converter/1',
+  manifest,                                     // its interface says which one you implement
   properties: { quality: 'high' },
   methods: { async open(file) { ... }, ... }
 });
@@ -128,25 +123,36 @@ const host = new PluginHost({
   hostName: 'myMediaCaster',
   onMisbehave: (plugin, reason) => showBanner(`${plugin.name} was turned off: ${reason}`)
 });
-const pdf = await host.add('https://mymediacaster.github.io/pdf-plugin/mymediacaster-plugin.json');
+host.load();                              // plugins added before (saved), not started
+const info = await host.probe('https://mymediacaster.github.io/pdf-plugin/');  // load it sandboxed, ask what it is
+const pdf = host.install(info.url, info.manifest);   // the user said yes: saved, turned on
 host.find(file);                          // the enabled plugin for a file, or null
 const r = await pdf.call('open', file);   // starts it first if needed
 pdf.callWith({ priority: 'high' }, 'render', r.doc, 0, { maxWidth: 1920, maxHeight: 1920 });
-pdf.on('progress', ...); await pdf.get('openDocuments'); pdf.setEnabled(false);
+pdf.onEvent('progress', ...); await pdf.get('openDocuments'); pdf.setEnabled(false); host.uninstall(pdf.id);
 documentConverterFor(pdf);                // a converter for the app's viewer
 ```
 
 ## How it works (you don't need this to write a plugin)
 
-1. The host checks the manifest: https, a known interface, and an entry **on another origin than the app's**.
-2. It loads the entry in `<iframe sandbox="allow-scripts allow-same-origin">`, off screen.
+1. The host checks the URL: https (http only on localhost) and **another site than the app's**.
+2. It loads the page in `<iframe sandbox="allow-scripts allow-same-origin">`, off screen and not clickable, with every
+   powerful feature denied by its `allow` attribute and no referrer.
 3. The plugin says `hello` to its parent. The host checks the frame and its origin, then sends `connect` with a
    private `MessageChannel` port to that origin only. Everything after that goes over the port.
-4. Calls, results, errors, events and property changes are small messages. Files and images cross as `File` and
-   `Blob` objects (structured clone): nothing is uploaded anywhere.
+4. The plugin's first message is `ready`, with its manifest. The host checks it and keeps only the fields it knows,
+   cleaned and cut to length.
+5. Calls, results, errors, events and property changes are small messages. Files and images cross as `File` and
+   `Blob` objects (structured clone), never uploaded by the app. Whatever comes back is checked as data: known message
+   kinds only, images by their first bytes.
 5. Every 2 s the host pings; the plugin answers from its event loop with its heap size. See the limits in the
    interface document. A plugin that breaks them is turned off: its frame is removed, which ends its process, and the
    user is told why and can turn it back on.
+
+**Security.** `harness/test-plugins/hostile/` tries what a plugin mustn't do: read or navigate the app, open popups,
+show dialogs, use the camera or clipboard, reach the player frame, send HTML as text, or a script labelled as a PNG.
+All of that is blocked or refused. One thing the browser can't stop is a plugin using the network with the files it's
+given, so the app asks users to add plugins only from people they trust.
 
 **Sites and processes.** Chrome gives each *site* (scheme + registrable domain) its own process. A plugin on another
 site than the app can't freeze the app. Plugins that share a site share a process: `*.github.io` names are separate

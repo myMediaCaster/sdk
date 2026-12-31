@@ -3,7 +3,14 @@
   import { MMC } from '../../../mmc-plugin.js';
   // What the file says is what it does: "freeze", "memory", "flood", or anything else for one blank page.
   const plugin = MMC.plugin({
-    interface: 'mmc.document-converter/1',
+    manifest: {
+      id: 'com.mymediacaster.test.misbehaving',
+      name: 'Misbehaving test plugin',
+      version: '1.1.0',
+      description: 'For testing the host\'s watchdog: it freezes, grabs memory or floods messages on request. Never ship this.',
+      interface: 'mmc.document-converter/1',
+      handles: { extensions: ['bad'] }
+    },
     methods: {
       async open(file) {
         const what = (await file.text()).trim();

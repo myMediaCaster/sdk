@@ -1,22 +1,39 @@
 /**
- * myMediaCaster plugin SDK: the host side. Version 1.0.0. MIT licence.
+ * myMediaCaster plugin SDK: the host side. Version 1.1.0. MIT licence.
  * The same file is used by the myMediaCaster app (staging/phoenix/js/mmc-host.js) and the dev harness.
  *
+ * A plugin is added by the URL of its page. Nothing is fetched with CORS: the host loads the page in a sandboxed
+ * iframe and the plugin describes itself (its manifest) through the SDK's private channel.
+ *
  *   const host = new PluginHost({ hostName: 'myMediaCaster', onMisbehave(plugin, reason) { ... } });
- *   const pdf = await host.add('https://mymediacaster.github.io/pdf-plugin/mymediacaster-plugin.json');
- *   host.find(file)                       // the enabled plugin that handles a file, or null
- *   await pdf.start();                    // sandboxed iframe + handshake (also done by the first call)
- *   const r = await pdf.call('open', file);
- *   pdf.on('progress', (d) => ...);  pdf.get('openDocuments');  pdf.set('x', 1);
- *   documentConverterFor(pdf)             // a converter for the viewer (docs/viewer.md contract)
+ *   host.load();                                  // the plugins added before (from storage), not started
+ *   const info = await host.probe(url);           // is it a plugin, and what does it do? {manifest, origin, sdk}
+ *   const pdf = host.install(url, info.manifest); // add it (saved), enabled
+ *   host.find(file)                               // the enabled plugin that handles a file, or null
+ *   const r = await pdf.call('open', file);       // starts it if needed
+ *   pdf.setEnabled(false); host.uninstall(pdf.id);
+ *   documentConverterFor(pdf)                     // a converter for the viewer (docs/viewer.md contract)
  *
  * Protocol (API 1), all hidden behind the two SDK files:
  *   plugin -> parent (window.postMessage): {mmc:1, type:'hello', sdk, interface}, repeated until connected
- *   host -> plugin (to the entry's origin only): {mmc:1, type:'connect', api:1, host}, with a MessagePort
+ *   host -> plugin (to the plugin page's origin only): {mmc:1, type:'connect', api:1, host}, with a MessagePort
  *   then over the port only:
  *     host -> plugin: {t:'call', id, method, args} {t:'get', id, name} {t:'set', id, name, value} {t:'ping', id}
- *     plugin -> host: {t:'ready', interface, methods, properties} {t:'result', id, value} {t:'error', id, message, code}
- *                     {t:'event', name, data} {t:'prop', name, value} {t:'pong', id, memoryMB}
+ *     plugin -> host: {t:'ready', manifest, interface, methods, properties, sdk} {t:'result', id, value}
+ *                     {t:'error', id, message, code} {t:'event', name, data} {t:'prop', name, value} {t:'pong', id, memoryMB}
+ *
+ * Security: what a plugin can and can't do
+ *   - It must be on another site than the app (Chrome then gives it its own process, and it shares no storage or
+ *     cookies with the app). https only (http on localhost / 127.0.0.1 for development).
+ *   - Its frame: sandbox="allow-scripts allow-same-origin" (no popups, top navigation, forms, downloads, dialogs,
+ *     pointer lock), every powerful feature denied (camera, microphone, location, USB, clipboard, payment,
+ *     fullscreen ...), no referrer, off screen and not clickable.
+ *   - It talks only over its own MessagePort; the app has no other way in. Everything it sends is checked as data:
+ *     known message kinds only, sizes and lengths bounded, images only as PNG/JPEG/WebP Blobs. Its text is shown as
+ *     text, never as HTML.
+ *   - It keeps its identity: if the page at its URL later says it's a different plugin (another id or interface),
+ *     it isn't started.
+ *   - It only ever gets the files the user opens with it.
  *
  * The watchdog turns a plugin off (and says why) when it:
  *   - doesn't answer the heartbeat for limits.unresponsiveMs (its thread is stuck),
@@ -26,7 +43,7 @@
  * Turning it off removes its iframe, which ends its process (it's on another site), and is remembered.
  */
 
-export const HOST_SDK_VERSION = '1.0.0';
+export const HOST_SDK_VERSION = '1.1.0';
 export const API_VERSION = 1;
 export const KNOWN_INTERFACES = ['mmc.document-converter/1'];
 
@@ -38,43 +55,111 @@ export const DEFAULT_LIMITS = {
     messagesPerSecond: 500,
     callTimeoutMs: 60000,
     maxTimeouts: 3,           // within 5 minutes
-    concurrency: 2            // calls in flight at once; the rest wait
+    concurrency: 2,           // calls in flight at once; the rest wait
+    maxPages: 10000,
+    maxImageBytes: 64 * 1024 * 1024
 };
 
-const STATE_KEY = 'mmc.plugins.state';
+const STORE_KEY = 'mmc.plugins';
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+const MESSAGE_KINDS = new Set(['ready', 'result', 'error', 'pong', 'event', 'prop']);
 
-/** Checks a manifest. Returns {ok, errors, manifest} with entry and icon made absolute. */
-export function validateManifest(m, manifestUrl, hostOrigin = location.origin) {
+// Every powerful feature, denied to the plugin's frame (unknown names are ignored by the browser).
+const DENY_FEATURES = ['accelerometer', 'ambient-light-sensor', 'attribution-reporting', 'autoplay', 'bluetooth', 'browsing-topics',
+    'camera', 'clipboard-read', 'clipboard-write', 'compute-pressure', 'display-capture', 'encrypted-media', 'fullscreen',
+    'gamepad', 'geolocation', 'gyroscope', 'hid', 'identity-credentials-get', 'idle-detection', 'keyboard-map',
+    'local-fonts', 'magnetometer', 'microphone', 'midi', 'otp-credentials', 'payment', 'picture-in-picture',
+    'publickey-credentials-create', 'publickey-credentials-get', 'screen-wake-lock', 'serial', 'speaker-selection',
+    'storage-access', 'usb', 'web-share', 'window-management', 'xr-spatial-tracking']
+    .map((f) => `${f} 'none'`).join('; ');
+
+// Multi-part public suffixes we may meet (the full list is publicsuffix.org); enough to tell sites apart.
+const MULTI_SUFFIXES = ['github.io', 'gitlab.io', 'netlify.app', 'vercel.app', 'pages.dev', 'web.app', 'firebaseapp.com',
+    'herokuapp.com', 'glitch.me', 'co.uk', 'org.uk', 'ac.uk', 'com.au', 'net.au', 'co.in', 'co.jp', 'co.nz', 'com.br', 'co.za'];
+
+/** The site (scheme + registrable domain) of a URL, as Chrome uses it for process isolation. */
+export function siteOf(url) {
+    const u = new URL(url);
+    const h = u.hostname;
+    if (/^[\d.]+$/.test(h) || h.includes(':') || h === 'localhost' || !h.includes('.')) return `${u.protocol}//${h}`;
+    const labels = h.split('.');
+    const suffix = MULTI_SUFFIXES.find((s) => h === s || h.endsWith('.' + s));
+    const keep = suffix ? suffix.split('.').length + 1 : 2;
+    return `${u.protocol}//${labels.slice(-keep).join('.')}`;
+}
+
+/** Checks a plugin's URL. Returns the clean URL, or throws a PluginError saying what's wrong. */
+export function checkPluginUrl(raw, hostHref = location.href) {
+    let u;
+    try { u = new URL(String(raw).trim()); } catch (e) { throw new PluginError('That isn\'t a web address', 'bad-url'); }
+    const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname);
+    if (u.protocol !== 'https:' && !(local && u.protocol === 'http:')) throw new PluginError('A plugin\'s address must start with https://', 'bad-url');
+    if (u.username || u.password) throw new PluginError('A plugin\'s address can\'t contain a user name or password', 'bad-url');
+    u.hash = '';
+    if (u.origin === new URL(hostHref).origin) throw new PluginError('A plugin must be on its own website, not this app\'s', 'same-origin');
+    if (siteOf(u.href) === siteOf(hostHref)) {
+        throw new PluginError(`A plugin must be on another website than this app (${new URL(hostHref).hostname})${local ? '. When developing on localhost, load the plugin from 127.0.0.1' : ''}`, 'same-site');
+    }
+    return u.href;
+}
+
+const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+
+/**
+ * Checks a manifest a plugin sent. Returns {ok, errors, manifest} with only the fields we use, cleaned and bounded.
+ * pluginUrl: where the plugin was loaded from (its icon must be on that origin).
+ */
+export function validateManifest(m, pluginUrl) {
     const errors = [];
-    if (!m || typeof m !== 'object') return { ok: false, errors: ['The manifest is not a JSON object'] };
-    const need = (k, type) => { if (typeof m[k] !== type || (type === 'string' && !m[k].trim())) errors.push(`"${k}" must be a ${type}`); };
-    need('id', 'string'); need('name', 'string'); need('version', 'string'); need('entry', 'string'); need('interface', 'string');
-    if (m.manifestVersion !== 1) errors.push('"manifestVersion" must be 1');
+    if (!m || typeof m !== 'object') return { ok: false, errors: ['It sent no description of itself (manifest)'] };
+    const need = (k, max) => { if (!str(m[k], max)) errors.push(`"${k}" is missing`); };
+    need('id', 100); need('name', 60); need('version', 30); need('interface', 60);
+    if (m.manifestVersion !== undefined && m.manifestVersion !== 1) errors.push('"manifestVersion" must be 1');
     if (m.id && !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(m.id)) errors.push('"id" must be reverse-DNS, e.g. com.example.pdf');
-    if (m.interface && !KNOWN_INTERFACES.includes(m.interface)) errors.push(`Unknown interface "${m.interface}" (known: ${KNOWN_INTERFACES.join(', ')})`);
-    const h = m.handles || {};
-    const exts = Array.isArray(h.extensions) ? h.extensions : [];
-    const mimes = Array.isArray(h.mimeTypes) ? h.mimeTypes : [];
-    if (!exts.length && !mimes.length) errors.push('"handles" must list extensions or mimeTypes');
-    if (exts.some((x) => typeof x !== 'string' || x !== x.toLowerCase() || x.startsWith('.'))) errors.push('extensions are lower case, without the dot');
-    if (m.outputs && (!Array.isArray(m.outputs) || m.outputs.some((o) => !/^image\/(png|jpeg|webp)$/.test(o)))) errors.push('"outputs" may list image/png, image/jpeg, image/webp');
-    let entry = null, icon = null;
-    try {
-        entry = new URL(m.entry, manifestUrl);
-        const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(entry.hostname);
-        if (entry.protocol !== 'https:' && !(local && entry.protocol === 'http:')) errors.push('"entry" must be https (http only on localhost)');
-        if (entry.origin === hostOrigin) errors.push('A plugin must be on its own origin, not the app\'s');
-    } catch (e) { errors.push('"entry" is not a valid URL'); }
-    try { if (m.icon) icon = new URL(m.icon, manifestUrl).href; } catch (e) { /* no icon */ }
+    if (m.interface && !KNOWN_INTERFACES.includes(m.interface)) errors.push(`It implements "${str(m.interface, 60)}", which this app doesn't know`);
+    const h = m.handles && typeof m.handles === 'object' ? m.handles : {};
+    const exts = (Array.isArray(h.extensions) ? h.extensions : []).filter((x) => typeof x === 'string').slice(0, 50);
+    const mimes = (Array.isArray(h.mimeTypes) ? h.mimeTypes : []).filter((x) => typeof x === 'string').slice(0, 50);
+    if (!exts.length && !mimes.length) errors.push('It doesn\'t say which files it opens ("handles")');
+    if (exts.some((x) => !/^[a-z0-9]{1,10}$/.test(x))) errors.push('extensions are lower case, without the dot');
+    if (mimes.some((x) => !/^[a-z0-9.+-]+\/([a-z0-9.+-]+|\*)$/i.test(x))) errors.push('mimeTypes must look like type/subtype');
+    // Nobody takes over everything: no "*/*" and no catch-all for video or audio (the app plays those itself).
+    if (mimes.some((x) => /^(\*|video|audio)\//i.test(x))) errors.push('A plugin can\'t claim all files, all video or all audio');
+    const outputs = Array.isArray(m.outputs) && m.outputs.length ? m.outputs : ['image/png'];
+    if (outputs.some((o) => !IMAGE_TYPES.includes(o))) errors.push('"outputs" may list image/png, image/jpeg, image/webp');
+    let icon = null;
+    if (m.icon) {
+        try {
+            const u = new URL(m.icon, pluginUrl);
+            if (u.origin === new URL(pluginUrl).origin) icon = u.href; // only from its own site
+        } catch (e) { /* no icon */ }
+    }
+    const homepage = (() => { try { const u = new URL(m.homepage); return u.protocol === 'https:' ? u.href : null; } catch (e) { return null; } })();
     const manifest = {
-        ...m,
-        entry: entry && entry.href,
+        manifestVersion: 1,
+        id: str(m.id, 100),
+        name: str(m.name, 60),
+        version: str(m.version, 30),
+        interface: str(m.interface, 60),
+        description: str(m.description, 300),
+        author: str(m.author, 80),
+        license: str(m.license, 40),
+        homepage,
         icon,
-        manifestUrl,
-        handles: { extensions: exts, mimeTypes: mimes.map((x) => String(x).toLowerCase()) },
-        outputs: m.outputs && m.outputs.length ? m.outputs : ['image/png']
+        category: m.category === 'image' ? 'image' : 'document',
+        handles: { extensions: exts, mimeTypes: mimes.map((x) => x.toLowerCase()) },
+        outputs: outputs.filter((o) => IMAGE_TYPES.includes(o)),
+        permissions: (Array.isArray(m.permissions) ? m.permissions : []).filter((p) => typeof p === 'string').slice(0, 10).map((p) => str(p, 40))
     };
     return { ok: !errors.length, errors, manifest };
+}
+
+/** 'image/png' | 'image/jpeg' | 'image/webp' from a file's first 12 bytes, or null. */
+export function sniffImage(h) {
+    if (h.length >= 8 && h[0] === 0x89 && h[1] === 0x50 && h[2] === 0x4e && h[3] === 0x47 && h[4] === 0x0d && h[5] === 0x0a && h[6] === 0x1a && h[7] === 0x0a) return 'image/png';
+    if (h.length >= 3 && h[0] === 0xff && h[1] === 0xd8 && h[2] === 0xff) return 'image/jpeg';
+    if (h.length >= 12 && String.fromCharCode(...h.slice(0, 4)) === 'RIFF' && String.fromCharCode(...h.slice(8, 12)) === 'WEBP') return 'image/webp';
+    return null;
 }
 
 const extOf = (name) => ((name || '').split('.').pop() || '').toLowerCase();
@@ -92,10 +177,12 @@ export class PluginError extends Error {
 }
 
 export class Plugin {
-    constructor(host, manifest) {
+    /** url: the plugin's page. manifest: what it said about itself last time (null while probing). */
+    constructor(host, url, manifest = null) {
         this.host = host;
+        this.url = url;
+        this.origin = new URL(url).origin;
         this.manifest = manifest;
-        this.id = manifest.id;
         this.status = 'idle';          // idle | starting | ready | disabled | failed
         this.reason = '';
         this.properties = {};
@@ -108,7 +195,8 @@ export class Plugin {
         this.seq = 0;
     }
 
-    get name() { return this.manifest.name; }
+    get id() { return this.manifest ? this.manifest.id : null; }
+    get name() { return this.manifest ? this.manifest.name : new URL(this.url).host; }
     /** Working on a request (or has some waiting). */
     get busy() { return this.inFlight > 0 || this.queue.length > 0; }
     get enabled() { return this.status !== 'disabled'; }
@@ -138,14 +226,12 @@ export class Plugin {
         if (this.starting) return this.starting;
         if (this.status === 'ready') return Promise.resolve(this);
         const L = this.host.limits;
-        const entry = new URL(this.manifest.entry);
         this.setStatus('starting');
         this.starting = new Promise((resolve, reject) => {
             const frame = document.createElement('iframe');
-            frame.src = entry.href;
-            // Scripts on its own origin; no top navigation, popups, forms, downloads or modals.
+            frame.src = this.url;
             frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
-            frame.setAttribute('allow', '');
+            frame.setAttribute('allow', DENY_FEATURES);
             frame.referrerPolicy = 'no-referrer';
             frame.title = `Plugin: ${this.name}`;
             frame.setAttribute('aria-hidden', 'true');
@@ -155,25 +241,28 @@ export class Plugin {
 
             const fail = (message, code = 'start-failed') => {
                 cleanup();
+                this.abortStart = null;
                 this.teardown();
                 this.setStatus('failed', message);
                 reject(new PluginError(message, code));
             };
-            const timer = setTimeout(() => fail(`${this.name} didn't start within ${Math.round(L.startMs / 1000)} s`, 'start-timeout'), L.startMs);
+            const timer = setTimeout(() => fail(this.manifest
+                ? `${this.name} didn't start within ${Math.round(L.startMs / 1000)} s. Are you online?`
+                : 'That page didn\'t answer as a myMediaCaster plugin', 'start-timeout'), L.startMs);
             const onHello = (e) => {
-                if (e.source !== frame.contentWindow || e.origin !== entry.origin) return;
+                if (e.source !== frame.contentWindow || e.origin !== this.origin) return;
                 const d = e.data;
                 if (!d || d.mmc !== API_VERSION || d.type !== 'hello') return;
                 window.removeEventListener('message', onHello);
                 const ch = new MessageChannel();
                 this.port = ch.port1;
-                this.port.onmessage = (m) => this.receive(m.data, { resolve, fail, timer });
+                this.port.onmessage = (m) => this.receive(m.data, { resolve, fail });
                 this.port.start();
                 frame.contentWindow.postMessage({ mmc: API_VERSION, type: 'connect', api: API_VERSION,
-                    host: { name: this.host.hostName, version: this.host.hostVersion } }, entry.origin, [ch.port2]);
+                    host: { name: this.host.hostName, version: this.host.hostVersion } }, this.origin, [ch.port2]);
             };
             const cleanup = () => { clearTimeout(timer); window.removeEventListener('message', onHello); };
-            this.readyHandshake = { cleanup };
+            this.handshake = { cleanup };
             // Torn down (turned off) while still starting: fail the start too.
             this.abortStart = (err) => { cleanup(); reject(err); };
             window.addEventListener('message', onHello);
@@ -184,25 +273,32 @@ export class Plugin {
     }
 
     receive(msg, handshake) {
-        if (!msg || typeof msg !== 'object') return;
+        if (!msg || typeof msg !== 'object' || !MESSAGE_KINDS.has(msg.t)) return; // only what the protocol has
         if (this.countMessage()) return;
         switch (msg.t) {
             case 'ready': {
                 if (this.status !== 'starting') return;
-                if (msg.interface !== this.manifest.interface) {
-                    handshake.fail(`${this.name} implements ${msg.interface}, but its manifest says ${this.manifest.interface}`, 'interface');
+                const { ok, errors, manifest } = validateManifest(msg.manifest, this.url);
+                if (!ok) { handshake.fail(`It isn't a plugin this app can use: ${errors.join('; ')}`, 'manifest'); return; }
+                if (msg.interface !== manifest.interface) { handshake.fail(`It says it implements ${manifest.interface} but answers as ${String(msg.interface).slice(0, 60)}`, 'interface'); return; }
+                // Same URL, different plugin: don't run it in the old one's place.
+                if (this.manifest && (manifest.id !== this.manifest.id || manifest.interface !== this.manifest.interface)) {
+                    handshake.fail(`The page at ${new URL(this.url).host} is now a different plugin (${manifest.id})`, 'identity');
                     return;
                 }
-                this.readyHandshake.cleanup();
+                this.handshake.cleanup();
                 this.abortStart = null;
-                this.methods = msg.methods || [];
-                this.properties = msg.properties || {};
-                this.sdkVersion = msg.sdk;
+                const updated = this.manifest && manifest.version !== this.manifest.version;
+                this.manifest = manifest;
+                this.methods = (Array.isArray(msg.methods) ? msg.methods : []).filter((x) => typeof x === 'string').slice(0, 100);
+                this.properties = msg.properties && typeof msg.properties === 'object' ? { ...msg.properties } : {};
+                this.sdkVersion = String(msg.sdk || '').slice(0, 20);
                 this.generation++;
                 this.lastPong = performance.now();
                 this.startHeartbeat();
                 this.setStatus('ready');
-                this.host.log(`[Plugins] ${this.name} ${this.manifest.version} ready (SDK ${msg.sdk}, ${new URL(this.manifest.entry).origin})`);
+                if (updated) this.host.saveManifest(this);
+                this.host.log(`[Plugins] ${manifest.name} ${manifest.version} ready (SDK ${this.sdkVersion}, ${this.origin})`);
                 handshake.resolve(this);
                 this.pump();
                 return;
@@ -210,39 +306,46 @@ export class Plugin {
             case 'result':
             case 'error': {
                 const p = this.pending.get(msg.id);
-                if (!p) return;
+                if (!p || p.ping) return;
                 this.pending.delete(msg.id);
                 clearTimeout(p.timer);
-                this.inFlight = Math.max(0, this.inFlight - (p.counted ? 1 : 0));
+                this.inFlight = Math.max(0, this.inFlight - 1);
                 if (msg.t === 'result') p.resolve(msg.value);
-                else p.reject(new PluginError(msg.message || 'Plugin error', msg.code || 'failed'));
+                else p.reject(new PluginError(String(msg.message || 'Plugin error').slice(0, 300), String(msg.code || 'failed').slice(0, 40)));
                 this.pump();
                 return;
             }
             case 'pong': {
                 const p = this.pending.get(msg.id);
-                if (p) { this.pending.delete(msg.id); p.resolve(); }
+                if (!p || !p.ping) return;
+                this.pending.delete(msg.id);
                 this.lastPong = performance.now();
                 this.heldUp = false;
-                this.stats.latencyMs = Math.round(this.lastPong - (p ? p.sentAt : this.lastPong));
-                this.stats.memoryMB = msg.memoryMB;
-                if (msg.memoryMB != null && msg.memoryMB > this.host.limits.memoryMB) {
+                this.stats.latencyMs = Math.round(this.lastPong - p.sentAt);
+                const mem = Number.isFinite(msg.memoryMB) ? Math.round(msg.memoryMB) : null;
+                this.stats.memoryMB = mem;
+                if (mem != null && mem > this.host.limits.memoryMB) {
                     this.memoryStrikes = (this.memoryStrikes || 0) + 1;
-                    if (this.memoryStrikes >= 3) this.misbehave(`it is using ${msg.memoryMB} MB of memory (the limit is ${this.host.limits.memoryMB} MB)`);
+                    if (this.memoryStrikes >= 3) this.misbehave(`it is using ${mem} MB of memory (the limit is ${this.host.limits.memoryMB} MB)`);
                 } else {
                     this.memoryStrikes = 0;
                 }
                 return;
             }
             case 'event':
-                this.fire(msg.name, msg.data);
+                if (typeof msg.name !== 'string' || msg.name.length > 64) return;
+                this.fire(`event:${msg.name}`, msg.data);
                 return;
             case 'prop':
+                if (typeof msg.name !== 'string' || msg.name.length > 64) return;
                 this.properties[msg.name] = msg.value;
                 this.fire('propertychange', { name: msg.name, value: msg.value });
                 return;
         }
     }
+
+    /** A plugin's own event (e.g. 'progress'). */
+    onEvent(name, fn) { return this.on(`event:${name}`, fn); }
 
     /** Counts messages per second; true (and turned off) when the plugin floods us. */
     countMessage() {
@@ -274,9 +377,9 @@ export class Plugin {
                 return;
             }
             const id = ++this.seq;
-            this.pending.set(id, { resolve: () => {}, reject: () => {}, sentAt: performance.now(), ping: true });
+            this.pending.set(id, { ping: true, sentAt: performance.now() });
             // Pings that never come back are dropped after a while, so they don't pile up.
-            setTimeout(() => this.pending.delete(id), L.unresponsiveMs + 1000);
+            setTimeout(() => { const p = this.pending.get(id); if (p && p.ping) this.pending.delete(id); }, L.unresponsiveMs + 1000);
             this.port.postMessage({ t: 'ping', id });
         }, L.pingMs);
     }
@@ -313,7 +416,7 @@ export class Plugin {
             const job = this.queue.shift();
             const id = ++this.seq;
             const msg = job.kind === 'call' ? { t: 'call', id, method: job.method, args: job.args } : { ...job.msg, id };
-            const entry = { resolve: job.resolve, reject: job.reject, counted: true, sentAt: performance.now() };
+            const entry = { resolve: job.resolve, reject: job.reject, sentAt: performance.now() };
             entry.timer = setTimeout(() => {
                 if (!this.pending.has(id)) return;
                 this.pending.delete(id);
@@ -347,20 +450,20 @@ export class Plugin {
         this.host.log(`[Plugins] ${this.name} turned off: ${reason}`);
         this.teardown(new PluginError(`${this.name} was turned off: ${reason}`, 'disabled'));
         this.setStatus('disabled', reason);
-        this.host.remember(this.id, { disabled: true, reason, at: Date.now() });
+        this.host.saveState(this);
         this.host.onMisbehave(this, reason);
     }
 
     /** Removes the iframe and fails everything outstanding. */
     teardown(err = new PluginError(`${this.name} stopped`, 'stopped')) {
         clearInterval(this.heartbeat);
-        if (this.readyHandshake) this.readyHandshake.cleanup();
+        if (this.handshake) this.handshake.cleanup();
         if (this.abortStart) { const abort = this.abortStart; this.abortStart = null; abort(err); }
         if (this.port) { try { this.port.close(); } catch (e) { /* closed */ } }
         this.port = null;
         if (this.frame) this.frame.remove();
         this.frame = null;
-        for (const [, p] of this.pending) { clearTimeout(p.timer); p.reject(err); }
+        for (const [, p] of this.pending) { clearTimeout(p.timer); if (p.reject) p.reject(err); }
         this.pending.clear();
         for (const job of this.queue.splice(0)) job.reject(err);
         this.inFlight = 0;
@@ -375,21 +478,20 @@ export class Plugin {
     /** The user turned it off or back on. */
     setEnabled(on) {
         if (on) {
-            this.host.remember(this.id, { disabled: false });
             this.stats.timeouts = [];
             this.memoryStrikes = 0;
             if (this.status === 'disabled' || this.status === 'failed') this.setStatus('idle');
         } else {
             this.teardown(new PluginError(`${this.name} was turned off`, 'disabled'));
-            this.host.remember(this.id, { disabled: true, reason: 'turned off in Settings', at: Date.now() });
             this.setStatus('disabled', 'turned off in Settings');
         }
+        this.host.saveState(this);
     }
 }
 
 export class PluginHost {
     constructor({ hostName = 'myMediaCaster', hostVersion = '', container = document.body, limits = {}, log = console.log,
-        onMisbehave = () => {}, onStatus = () => {}, storage = window.localStorage } = {}) {
+        onMisbehave = () => {}, onStatus = () => {}, storage = window.localStorage, storageKey = STORE_KEY } = {}) {
         this.hostName = hostName;
         this.hostVersion = hostVersion;
         this.container = container;
@@ -398,82 +500,94 @@ export class PluginHost {
         this.onMisbehave = onMisbehave;
         this.onStatus = onStatus;
         this.storage = storage;
-        this.plugins = new Map();
+        this.storageKey = storageKey;
+        this.plugins = new Map(); // id -> Plugin
     }
 
-    state() {
-        try { return JSON.parse(this.storage.getItem(STATE_KEY) || '{}'); } catch (e) { return {}; }
+    // ---- what's saved: [{url, manifest, disabled, reason}]
+
+    saved() {
+        try {
+            const v = JSON.parse(this.storage.getItem(this.storageKey) || '[]');
+            return Array.isArray(v) ? v : [];
+        } catch (e) { return []; }
     }
 
-    remember(id, patch) {
-        const s = this.state();
-        s[id] = { ...(s[id] || {}), ...patch };
-        try { this.storage.setItem(STATE_KEY, JSON.stringify(s)); } catch (e) { /* private mode */ }
+    write(list) {
+        try { this.storage.setItem(this.storageKey, JSON.stringify(list)); } catch (e) { /* private mode */ }
+    }
+
+    saveState(plugin) {
+        this.write(this.saved().map((s) => (s.url === plugin.url ? { ...s, disabled: plugin.status === 'disabled', reason: plugin.status === 'disabled' ? plugin.reason : '' } : s)));
+    }
+
+    saveManifest(plugin) {
+        this.write(this.saved().map((s) => (s.url === plugin.url ? { ...s, manifest: plugin.manifest } : s)));
+    }
+
+    /** The plugins added before. They aren't started until a file needs one. */
+    load() {
+        for (const s of this.saved()) {
+            try {
+                const url = checkPluginUrl(s.url);
+                const { ok, manifest } = validateManifest(s.manifest, url);
+                if (!ok) continue;
+                this.register(url, manifest, s.disabled ? s.reason || 'turned off' : null);
+            } catch (e) { this.log(`[Plugins] ${s.url}: ${e.message}`); }
+        }
+        return [...this.plugins.values()];
     }
 
     /**
-     * Adds a plugin by its manifest URL. `known` is what we already know about it (the app's catalog, or the copy
-     * saved last time), used when the manifest can't be fetched (offline) so its files are still recognised.
+     * Opens a page in the sandbox and asks what it is. Resolves {url, origin, manifest, sdk} for a plugin this app can
+     * use, or rejects with the reason (not a plugin, wrong site, unknown interface ...). Nothing is saved.
      */
-    async add(manifestUrl, known = null) {
-        const saved = Object.values(this.state()).find((s) => s.manifestUrl === manifestUrl);
-        // Known already (catalog or saved copy): usable at once, so files are recognised before (or without) the network.
-        let plugin = (saved && saved.manifest) || known ? this.addKnown(manifestUrl, (saved && saved.manifest) || known) : null;
-        let raw = null;
+    async probe(rawUrl) {
+        const url = checkPluginUrl(rawUrl);
+        const p = new Plugin(this, url, null);
+        p.setStatus = (status, reason) => { p.status = status; p.reason = reason; }; // quiet while probing
         try {
-            const res = await fetch(manifestUrl, { cache: 'no-cache', credentials: 'omit' });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            raw = await res.json();
-            this.remember(raw.id || manifestUrl, { manifest: raw, manifestUrl });
-        } catch (e) {
-            if (!plugin) throw new PluginError(`Can't load the plugin manifest ${manifestUrl}: ${e.message}`, 'manifest');
-            this.log(`[Plugins] ${manifestUrl}: ${e.message}; using the copy we know`);
-            return plugin;
+            await p.start();
+            return { url, origin: p.origin, manifest: p.manifest, sdk: p.sdkVersion, methods: p.methods };
+        } finally {
+            p.teardown();
         }
-        const { ok, errors, manifest } = validateManifest(raw, manifestUrl);
-        if (!ok) throw new PluginError(`Invalid plugin manifest ${manifestUrl}: ${errors.join('; ')}`, 'manifest');
-        if (plugin && plugin.id === manifest.id) {
-            // The same plugin: take the fresh manifest (a new version applies from its next start).
-            plugin.manifest = manifest;
-            this.onStatus(plugin);
-            return plugin;
-        }
-        return this.register(manifest);
     }
 
-    /** Adds a plugin from a manifest we already have (no network). */
-    addKnown(manifestUrl, raw) {
-        const { ok, errors, manifest } = validateManifest(raw, manifestUrl);
-        if (!ok) throw new PluginError(`Invalid plugin manifest ${manifestUrl}: ${errors.join('; ')}`, 'manifest');
-        const existing = this.plugins.get(manifest.id);
-        if (existing && existing.manifest.manifestUrl === manifestUrl) return existing;
-        return this.register(manifest);
+    /** Adds a probed plugin, enabled, and remembers it. A plugin with the same id is replaced. */
+    install(url, manifest) {
+        url = checkPluginUrl(url);
+        const old = this.plugins.get(manifest.id);
+        if (old) this.uninstall(old.id);
+        const list = this.saved().filter((s) => s.url !== url && !(s.manifest && s.manifest.id === manifest.id));
+        list.push({ url, manifest, disabled: false, reason: '', addedAt: Date.now() });
+        this.write(list);
+        return this.register(url, manifest, null);
     }
 
-    register(manifest) {
+    uninstall(id) {
+        const p = this.plugins.get(id);
+        if (!p) return;
+        p.teardown();
+        this.plugins.delete(id);
+        this.write(this.saved().filter((s) => s.url !== p.url));
+        this.onStatus(p);
+    }
+
+    register(url, manifest, disabledReason) {
         const old = this.plugins.get(manifest.id);
         if (old) old.teardown();
-        const plugin = new Plugin(this, manifest);
-        const st = this.state()[manifest.id];
-        if (st && st.disabled) { plugin.status = 'disabled'; plugin.reason = st.reason || 'turned off'; }
+        const plugin = new Plugin(this, url, manifest);
+        if (disabledReason) { plugin.status = 'disabled'; plugin.reason = disabledReason; }
         this.plugins.set(manifest.id, plugin);
         this.onStatus(plugin);
         return plugin;
     }
 
-    remove(id) {
-        const p = this.plugins.get(id);
-        if (p) p.teardown();
-        this.plugins.delete(id);
-    }
-
-    /**
-     * Other running plugins that share this one's process (Chrome isolates by site: scheme + registrable domain;
-     * *.github.io names are separate sites). Approximated by host name, which is right for github.io and localhost.
-     */
+    /** Other running plugins that share this one's process (Chrome isolates by site). */
     sameSite(plugin) {
-        const h = new URL(plugin.manifest.entry).hostname;
-        return [...this.plugins.values()].filter((p) => p !== plugin && p.status === 'ready' && new URL(p.manifest.entry).hostname === h);
+        const site = siteOf(plugin.url);
+        return [...this.plugins.values()].filter((p) => p !== plugin && p.status === 'ready' && siteOf(p.url) === site);
     }
 
     /** The enabled plugin that handles this file (a File or {name, type}), or null. */
@@ -488,15 +602,38 @@ export class PluginHost {
 
 /**
  * A converter for the viewer (docs/viewer.md: open(file) -> doc with pageCount, pageSize, render, thumbnail, close)
- * backed by a mmc.document-converter/1 plugin. If the plugin restarts, documents are opened again transparently.
+ * backed by a mmc.document-converter/1 plugin. Everything the plugin returns is checked before the app uses it.
+ * If the plugin restarts, documents are opened again transparently.
  */
 export function documentConverterFor(plugin) {
+    const L = plugin.host.limits;
     const outputType = () => (plugin.manifest.outputs.includes('image/png') ? 'image/png' : plugin.manifest.outputs[0]);
-    const checkBlob = (b) => {
-        if (!(b instanceof Blob) || !/^image\//.test(b.type)) throw new PluginError(`${plugin.name} returned something that isn't an image`, 'bad-output');
-        return b;
+    // An image is what its first bytes say, not what its label says. We hand on a copy with the type we found.
+    const checkBlob = async (b) => {
+        const bad = () => new PluginError(`${plugin.name} returned something that isn't a PNG, JPEG or WebP image`, 'bad-output');
+        if (!(b instanceof Blob)) throw bad();
+        if (b.size > L.maxImageBytes) throw new PluginError(`${plugin.name} returned an image of ${Math.round(b.size / 1048576)} MB`, 'bad-output');
+        const type = sniffImage(new Uint8Array(await b.slice(0, 12).arrayBuffer()));
+        if (!type) throw bad();
+        return type === b.type ? b : new Blob([b], { type });
     };
-    // Read from the manifest each time: a fetched manifest may replace the one known at start-up.
+    const checkOpen = (r) => {
+        if (!r || typeof r !== 'object' || !Number.isInteger(r.doc) || !Number.isInteger(r.pageCount) || r.pageCount < 1 || r.pageCount > L.maxPages) {
+            throw new PluginError(`${plugin.name} gave an answer this app can't use`, 'bad-output');
+        }
+        return { doc: r.doc, pageCount: r.pageCount, title: typeof r.title === 'string' ? r.title.slice(0, 200) : null };
+    };
+    const checkSize = (s) => {
+        const ok = s && Number.isFinite(s.width) && Number.isFinite(s.height) && s.width > 0 && s.height > 0 && s.width < 1e6 && s.height < 1e6;
+        if (!ok) throw new PluginError(`${plugin.name} gave a page size this app can't use`, 'bad-output');
+        return { width: s.width, height: s.height };
+    };
+    const box = (b) => ({
+        maxWidth: Math.max(1, Math.min(8192, Math.round(b.maxWidth || 1920))),
+        maxHeight: Math.max(1, Math.min(8192, Math.round(b.maxHeight || 1920))),
+        type: outputType()
+    });
+    // Read from the manifest each time: a restarted plugin may have a newer one.
     return {
         get id() { return plugin.manifest.id; },
         get name() { return plugin.manifest.name; },
@@ -505,19 +642,19 @@ export function documentConverterFor(plugin) {
         get mimeTypes() { return plugin.manifest.handles.mimeTypes; },
         plugin,
         async open(file) {
-            let r = await plugin.call('open', file);
+            let r = checkOpen(await plugin.call('open', file));
             let gen = plugin.generation;
             const live = async () => {
-                if (gen !== plugin.generation) { r = await plugin.call('open', file); gen = plugin.generation; }
+                if (gen !== plugin.generation) { r = checkOpen(await plugin.call('open', file)); gen = plugin.generation; }
                 return r.doc;
             };
             return {
                 pageCount: r.pageCount,
                 title: r.title,
-                pageSize: async (i) => plugin.call('pageSize', await live(), i),
-                // box may carry priority: 'high' for the page on screen.
-                render: async (i, { priority, ...box } = {}) => checkBlob(await plugin.callWith({ priority }, 'render', await live(), i, { type: outputType(), ...box })),
-                thumbnail: async (i, box = {}) => checkBlob(await plugin.call('thumbnail', await live(), i, { type: outputType(), ...box })),
+                pageSize: async (i) => checkSize(await plugin.call('pageSize', await live(), i)),
+                // b may carry priority: 'high' for the page on screen.
+                render: async (i, b = {}) => checkBlob(await plugin.callWith({ priority: b.priority }, 'render', await live(), i, box(b))),
+                thumbnail: async (i, b = {}) => checkBlob(await plugin.call('thumbnail', await live(), i, box({ maxWidth: 240, maxHeight: 340, ...b }))),
                 close: async () => { if (gen === plugin.generation && plugin.status === 'ready') await plugin.call('close', r.doc).catch(() => {}); }
             };
         }

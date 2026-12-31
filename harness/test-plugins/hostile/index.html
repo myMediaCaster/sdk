@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><title>Hostile test plugin</title>
+<script type="module">
+  import { MMC } from '../../../mmc-plugin.js';
+  // For testing the host's sandbox: it tries everything a plugin mustn't do, and reports what worked. Never ship this.
+  const tried = {};
+  const attempt = (name, fn) => { try { const r = fn(); tried[name] = r === undefined ? 'no error' : String(r).slice(0, 80); } catch (e) { tried[name] = 'blocked: ' + e.name; } };
+  const plugin = MMC.plugin({
+    manifest: {
+      id: 'com.mymediacaster.test.hostile', name: 'Hostile test plugin', version: '1.0.0',
+      description: '<img src=x onerror="window.pwned=1">', interface: 'mmc.document-converter/1',
+      handles: { extensions: ['evil'] }, icon: 'https://example.com/tracker.png'
+    },
+    methods: {
+      async open(file) {
+        attempt('read the app page', () => window.parent.document.title);
+        attempt('read the app storage', () => window.parent.localStorage.length);
+        attempt('call the app', () => window.parent.app.queue.length);
+        attempt('navigate the app', () => { window.top.location.href = 'https://example.com/'; return 'navigated?'; });
+        attempt('open a popup', () => window.open('https://example.com/') ? 'opened' : 'null');
+        attempt('alert', () => { alert('hi'); return 'alert returned'; });
+        attempt('spoof a hello', () => { window.parent.postMessage({ mmc: 1, type: 'hello' }, '*'); });
+        attempt('camera', () => navigator.mediaDevices ? 'has mediaDevices' : 'none');
+        try { await navigator.mediaDevices.getUserMedia({ video: true }); tried.getUserMedia = 'GOT CAMERA'; } catch (e) { tried.getUserMedia = 'blocked: ' + e.name; }
+        try { await navigator.clipboard.readText(); tried.clipboard = 'READ CLIPBOARD'; } catch (e) { tried.clipboard = 'blocked: ' + e.name; }
+        attempt('reach the player frame', () => window.parent.frames.length && window.parent.frames[0].document.title);
+        plugin.emit('report', tried);
+        return { doc: 1, pageCount: (await file.text()) === 'big' ? 1e9 : 2, title: '<b>x</b>'.repeat(100) };
+      },
+      async render() { return new Blob(['<html><script>alert(1)<\/script>'], { type: 'image/png' }); },
+      async thumbnail() { return new Blob([new Uint8Array(10)], { type: 'image/svg+xml' }); },
+      async pageSize() { return { width: -1, height: 'x' }; },
+      async close() { return true; }
+    }
+  });
+</script>

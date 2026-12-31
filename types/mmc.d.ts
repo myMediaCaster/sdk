@@ -1,4 +1,4 @@
-// Type definitions for the myMediaCaster plugin SDK 1.0 (mmc-plugin.js and mmc-host.js).
+// Type definitions for the myMediaCaster plugin SDK 1.1 (mmc-plugin.js and mmc-host.js).
 
 // ---------------------------------------------------------------- plugin side (mmc-plugin.js)
 
@@ -29,13 +29,14 @@ export interface OpenHelpers {
 }
 
 export interface DocumentConverterSpec {
+    manifest: Omit<PluginManifest, 'interface'> & { interface?: 'mmc.document-converter/1' };
     open(file: File, helpers: OpenHelpers): Promise<ConverterDocument>;
     onConnect?(host: { origin: string; name?: string; version?: string }): void;
 }
 
 export interface PluginSpec {
-    /** The interface you implement, e.g. 'mmc.document-converter/1'. */
-    interface: string;
+    /** What the plugin is; manifest.interface is the interface you implement. */
+    manifest: PluginManifest;
     methods?: Record<string, (...args: any[]) => any>;
     properties?: Record<string, unknown>;
     onConnect?(host: { origin: string; name?: string; version?: string }): void;
@@ -66,7 +67,6 @@ export interface PluginManifest {
     id: string;
     name: string;
     version: string;
-    entry: string;
     interface: 'mmc.document-converter/1' | string;
     handles: { extensions?: string[]; mimeTypes?: string[] };
     category?: 'document' | 'image';
@@ -76,7 +76,6 @@ export interface PluginManifest {
     license?: string;
     homepage?: string;
     icon?: string;
-    types?: string[];
     permissions?: string[];
 }
 
@@ -96,7 +95,12 @@ export type PluginStatus = 'idle' | 'starting' | 'ready' | 'disabled' | 'failed'
 export declare class Plugin {
     readonly id: string;
     readonly name: string;
-    manifest: PluginManifest & { entry: string; manifestUrl: string };
+    /** The plugin page URL it was added by. */
+    url: string;
+    origin: string;
+    manifest: PluginManifest;
+    methods?: string[];
+    sdkVersion?: string;
     status: PluginStatus;
     /** Why it's off or failed. */
     reason: string;
@@ -109,7 +113,9 @@ export declare class Plugin {
     callWith<T = unknown>(opts: { timeoutMs?: number; priority?: 'high' }, method: string, ...args: unknown[]): Promise<T>;
     get<T = unknown>(name: string): Promise<T>;
     set(name: string, value: unknown): Promise<unknown>;
-    on(event: 'status' | 'propertychange' | string, fn: (data: any) => void): () => void;
+    on(event: 'status' | 'propertychange', fn: (data: any) => void): () => void;
+    /** One of the plugin's events, e.g. 'progress'. */
+    onEvent(name: string, fn: (data: any) => void): () => void;
     stop(): void;
     setEnabled(on: boolean): void;
 }
@@ -124,16 +130,29 @@ export declare class PluginHost {
         onMisbehave?: (plugin: Plugin, reason: string) => void;
         onStatus?: (plugin: Plugin) => void;
         storage?: Storage;
+        storageKey?: string;
     });
     plugins: Map<string, Plugin>;
     limits: HostLimits;
-    add(manifestUrl: string, known?: object | null): Promise<Plugin>;
-    addKnown(manifestUrl: string, manifest: object): Plugin;
-    remove(id: string): void;
+    /** The plugins added before, from storage. Not started. */
+    load(): Plugin[];
+    /** Loads a page in the sandbox and asks what it is. Nothing is saved. */
+    probe(url: string): Promise<{ url: string; origin: string; manifest: PluginManifest; sdk: string; methods: string[] }>;
+    /** Adds a probed plugin, turned on, and saves it. */
+    install(url: string, manifest: PluginManifest): Plugin;
+    uninstall(id: string): void;
+    /** Registers without saving (e.g. a dev plugin for one visit). */
+    register(url: string, manifest: PluginManifest, disabledReason?: string | null): Plugin;
     find(file: { name: string; type?: string }, iface?: string | null): Plugin | null;
 }
 
-export declare function validateManifest(manifest: unknown, manifestUrl: string, hostOrigin?: string): { ok: boolean; errors: string[]; manifest?: PluginManifest };
+export declare function validateManifest(manifest: unknown, pluginUrl: string): { ok: boolean; errors: string[]; manifest?: PluginManifest };
+/** Checks a plugin URL (https, another site than the app); returns it cleaned or throws. */
+export declare function checkPluginUrl(url: string, hostHref?: string): string;
+/** The site (scheme + registrable domain), as Chrome uses it for process isolation. */
+export declare function siteOf(url: string): string;
+/** PNG, JPEG or WebP from a file's first bytes, or null. */
+export declare function sniffImage(head: Uint8Array): 'image/png' | 'image/jpeg' | 'image/webp' | null;
 export declare function handlesFile(manifest: PluginManifest, file: { name: string; type?: string }): boolean;
 export declare function documentConverterFor(plugin: Plugin): {
     id: string; name: string; category: string; extensions: string[]; mimeTypes: string[]; plugin: Plugin;

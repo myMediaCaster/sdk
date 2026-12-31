@@ -11,45 +11,49 @@ PPTX/ODP (a slide per page), e-books, comics (CBZ), and image formats browsers c
 
 ## Manifest
 
-`mymediacaster-plugin.json`, next to your entry page:
+The plugin describes itself in code, and the SDK hands that to the app when it connects. There's no manifest file,
+so the app never fetches anything from your site with CORS: you can host the plugin anywhere that serves https.
 
-```json
-{
-  "manifestVersion": 1,
-  "id": "com.example.docx",
-  "name": "Word documents",
-  "description": "Shows .docx files page by page.",
-  "version": "1.0.0",
-  "author": "Example Ltd",
-  "license": "MIT",
-  "homepage": "https://github.com/example/docx-plugin",
-  "entry": "index.html",
-  "icon": "icon.svg",
-  "types": ["converter"],
-  "category": "document",
-  "interface": "mmc.document-converter/1",
-  "handles": {
-    "extensions": ["docx"],
-    "mimeTypes": ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"]
+```js
+const manifest = {
+  id: 'com.example.docx',
+  name: 'Word documents',
+  version: '1.0.0',
+  interface: 'mmc.document-converter/1',
+  handles: {
+    extensions: ['docx'],
+    mimeTypes: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document']
   },
-  "outputs": ["image/png"],
-  "permissions": ["file-read"]
-}
+  outputs: ['image/png'],
+  category: 'document',
+  description: 'Shows .docx files page by page.',
+  author: 'Example Ltd',
+  license: 'MIT',
+  homepage: 'https://github.com/example/docx-plugin',
+  icon: 'icon.svg'
+};
+MMC.documentConverter({ manifest, async open(file) { ... } });
 ```
 
 | Field | Required | Meaning |
 |---|---|---|
-| `manifestVersion` | yes | `1` |
-| `id` | yes | Reverse-DNS, unique, lower case. A later plugin with the same id replaces the earlier one |
-| `name`, `version` | yes | Shown in Settings → Plugins |
-| `entry` | yes | Your page, relative to the manifest. **https** (http only on localhost). Not on the app's own origin |
-| `interface` | yes | `mmc.document-converter/1` |
-| `handles` | yes | `extensions` (lower case, no dot) and/or `mimeTypes` (`image/*` wildcards allowed). The app routes a file to you by its extension, then by its MIME type |
+| `id` | yes | Reverse-DNS, unique, lower case. A plugin with the same id replaces the earlier one. The page at a URL must keep its id: if it later says it's a different plugin, the app won't start it |
+| `name`, `version` | yes | Shown in Settings → Plugins (name up to 60 characters) |
+| `interface` | yes | `mmc.document-converter/1` (`MMC.documentConverter` fills it in) |
+| `handles` | yes | `extensions` (lower case, no dot) and/or `mimeTypes`. The app routes a file to you by its extension, then its MIME type. No catch-alls: `*/*`, `video/*` and `audio/*` are refused |
 | `category` | no | `document` (pages: the app shows the PAGES tab) or `image` (a single picture). Default `document` |
 | `outputs` | no | The image types you can make: `image/png`, `image/webp`, `image/jpeg`. Default `["image/png"]`; the app asks for PNG when you list it |
-| `icon`, `description`, `author`, `license`, `homepage`, `permissions` | no | Shown to the user |
+| `icon` | no | Relative to your page, and on your own origin (others are ignored) |
+| `description`, `author`, `license`, `homepage` | no | Shown to the user when they add the plugin (`homepage` must be https) |
 
-Serve the manifest with `Access-Control-Allow-Origin: *` (GitHub Pages does) so the app can read it.
+**How a user adds your plugin:**
+1. In Settings → Plugins they type the address of your page (e.g. `https://you.github.io/docx-plugin/`).
+2. The app loads it in the sandbox and asks what it is.
+3. It shows the name, author, licence, the file types and description.
+4. It adds the plugin when the user says so.
+5. Every plugin can be turned off and on, or removed, there.
+
+The page must be on another site than the app. For development, `localhost` and `127.0.0.1` count as different sites.
 
 ## Methods
 
@@ -92,6 +96,7 @@ a plugin off (and tells the user why) if it:
 |---|---|
 | doesn't answer the heartbeat (its JavaScript thread is stuck) | 15 s |
 | reports a JavaScript heap above | 1024 MB, three times in a row |
+| returns something that isn't what the interface says (an image that isn't really PNG/JPEG/WebP by its bytes, a page count over 10 000, a bad page size) | the request fails, and the app says so |
 | sends more messages than | 500 a second |
 | lets requests time out (each request may take) | 60 s; 3 time-outs in 5 minutes |
 | takes longer than this to load and connect | 20 s |
@@ -103,4 +108,8 @@ The app sends at most two requests at a time; the page on screen goes first.
 - Long work blocks your heartbeat. Do heavy decoding in a Worker, or in chunks that yield (`await` something) at least
   every few seconds.
 - No popups, top navigation, forms, downloads, alerts or prompts.
-- You only ever see the files the user opens with you. Nothing should leave the device: don't upload them.
+- You can't reach the app: not its page, storage, other frames, or anything but the SDK's channel. Text you send
+  (names, titles, errors) is shown as text, never as HTML, and is cut to length.
+- Camera, microphone, location, clipboard, USB, payment, fullscreen and other powerful features are denied to your frame.
+- You only ever see the files the user opens with you. Nothing should leave the device: don't upload them. The app
+  can't technically stop a plugin from using the network, so users are told to add plugins only from people they trust.

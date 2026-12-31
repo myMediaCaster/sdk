@@ -1,15 +1,26 @@
 /**
- * myMediaCaster plugin SDK: the plugin side. Version 1.0.0. MIT licence.
+ * myMediaCaster plugin SDK: the plugin side. Version 1.1.0. MIT licence.
  *
- * A plugin is a web page on its own origin. myMediaCaster loads it in a sandboxed iframe and talks to it only
- * through this SDK: methods (request/response), properties (get/set, with change notices) and events.
- * The postMessage protocol underneath is the SDK's business, not the plugin's.
+ * A plugin is a web page on its own site. The user adds it to myMediaCaster by its URL; the app loads it in a
+ * sandboxed iframe and talks to it only through this SDK: methods (request/response), properties (get/set, with
+ * change notices) and events. The plugin describes itself (its manifest) through the SDK too, so it can be hosted
+ * anywhere: no manifest file, no CORS. The postMessage protocol underneath is the SDK's business, not the plugin's.
+ *
+ * The manifest:
+ *
+ *   const manifest = {
+ *     id: 'com.example.pdf', name: 'PDF viewer', version: '1.0.0',
+ *     interface: 'mmc.document-converter/1',
+ *     handles: { extensions: ['pdf'], mimeTypes: ['application/pdf'] },
+ *     outputs: ['image/png'],
+ *     description, author, license, homepage, icon (a URL relative to the page), category: 'document'
+ *   };
  *
  * Generic plugin:
  *
  *   import { MMC } from './sdk/mmc-plugin.js';
  *   const plugin = MMC.plugin({
- *     interface: 'com.example.thing/1',
+ *     manifest,                                          // interface: manifest.interface
  *     properties: { level: 3 },                          // initial values; the host can read and set them
  *     methods: { async doSomething(arg) { ...; return result; } }
  *   });
@@ -19,6 +30,7 @@
  * A document converter (PDF, DOCX, ODT, TXT, MD ...) only says how to open a file; the SDK does the rest:
  *
  *   MMC.documentConverter({
+ *     manifest,
  *     async open(file) {
  *       return {
  *         pageCount, title?,
@@ -33,13 +45,15 @@
  * See interfaces/document-converter.md for the full interface.
  */
 
-export const SDK_VERSION = '1.0.0';
+export const SDK_VERSION = '1.1.0';
 export const API_VERSION = 1;
 
 class PluginRuntime {
-    constructor({ interface: iface, methods = {}, properties = {}, onConnect } = {}) {
-        if (!iface) throw new Error('MMC.plugin: name the interface you implement, e.g. "mmc.document-converter/1"');
-        this.interface = iface;
+    constructor({ manifest, methods = {}, properties = {}, onConnect } = {}) {
+        if (!manifest || !manifest.id || !manifest.interface) throw new Error('MMC.plugin: give your manifest (id, name, version, interface, handles ...)');
+        // Icons and other links are relative to this page; the host gets them absolute.
+        this.manifest = { manifestVersion: 1, ...manifest, icon: manifest.icon ? new URL(manifest.icon, location.href).href : null };
+        this.interface = manifest.interface;
         this.methods = methods;
         this.props = { ...properties };
         this.onConnect = onConnect;
@@ -66,7 +80,7 @@ class PluginRuntime {
             port.onmessage = (m) => this.receive(m.data);
             port.start();
             this.post({
-                t: 'ready', interface: this.interface, sdk: SDK_VERSION,
+                t: 'ready', manifest: this.manifest, interface: this.interface, sdk: SDK_VERSION,
                 methods: Object.keys(this.methods), properties: { ...this.props }
             });
             if (this.onConnect) this.onConnect(this.host);
@@ -158,7 +172,7 @@ export async function canvasToBlob(canvas, type = 'image/png', quality = 0.92) {
  * The document converter interface (mmc.document-converter/1) on top of a simple open(file) -> doc.
  * The SDK keeps the open documents, numbers them, checks arguments and closes them.
  */
-function documentConverter({ open, onConnect } = {}) {
+function documentConverter({ manifest, open, onConnect } = {}) {
     if (typeof open !== 'function') throw new Error('MMC.documentConverter: give an open(file) function');
     const docs = new Map();
     let next = 1;
@@ -171,8 +185,9 @@ function documentConverter({ open, onConnect } = {}) {
         if (!Number.isInteger(i) || i < 0 || i >= d.pageCount) throw Object.assign(new Error(`No page ${i}`), { code: 'no-page' });
         return i;
     };
+    if (manifest && manifest.interface && manifest.interface !== 'mmc.document-converter/1') throw new Error('MMC.documentConverter: the manifest\'s interface must be mmc.document-converter/1');
     const runtime = new PluginRuntime({
-        interface: 'mmc.document-converter/1',
+        manifest: { category: 'document', ...manifest, interface: 'mmc.document-converter/1' },
         properties: { openDocuments: 0 },
         onConnect,
         methods: {
