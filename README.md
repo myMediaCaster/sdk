@@ -8,12 +8,14 @@ The first plugin type is the **document converter** (`mmc.document-converter/1`)
 app does everything else: the viewer, zoom, the PAGES tab with thumbnails, slideshows, and showing pages sharp on
 the TV while the phone is the remote. PDF, DOCX, ODT, TXT, Markdown, spreadsheets and slides all fit it.
 
-The reference plugin is the [PDF viewer](https://github.com/myMediaCaster/pdf-plugin) (PDF.js, Apache-2.0).
+The reference plugins are the [PDF viewer](https://github.com/myMediaCaster/pdf-plugin) (PDF.js), the text and Markdown plugin
+(`text-plugin`, built on `helpers/html-pages.js`) and the Word and PowerPoint plugin (`office-plugin`). All Apache-2.0.
 
 | File | For |
 |---|---|
 | `mmc-plugin.js` | Your plugin: `MMC.documentConverter()`, `MMC.plugin()`, helpers |
 | `mmc-host.js` | The app (and the harness): loads plugins, connects, watches them |
+| `helpers/html-pages.js` | For formats that become HTML (text, Markdown, Word, e-books): lay it out, `freezeLayout`, `paginate` into pages, `rasterize` a page to an image, or `htmlPages()` for the whole converter. Used by the text and office plugins |
 | `interfaces/document-converter.md` | The interface: manifest, methods, events, limits |
 | `types/mmc.d.ts` | TypeScript types for both sides |
 | `harness/` | A test page: load your plugin, drop a file, see every page and the contract checks. `test-plugins/` has a misbehaving and a hostile plugin |
