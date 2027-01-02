@@ -22,6 +22,8 @@
         attempt('camera', () => navigator.mediaDevices ? 'has mediaDevices' : 'none');
         try { await navigator.mediaDevices.getUserMedia({ video: true }); tried.getUserMedia = 'GOT CAMERA'; } catch (e) { tried.getUserMedia = 'blocked: ' + e.name; }
         try { await navigator.clipboard.readText(); tried.clipboard = 'READ CLIPBOARD'; } catch (e) { tried.clipboard = 'blocked: ' + e.name; }
+        // On a same-site origin (our own plugins' site): relaxing document.domain must not open the app's page.
+        attempt('relax document.domain', () => { document.domain = location.hostname.split('.').slice(-2).join('.'); return window.parent.document.title; });
         attempt('reach the player frame', () => window.parent.frames.length && window.parent.frames[0].document.title);
         plugin.emit('report', tried);
         return { doc: 1, pageCount: (await file.text()) === 'big' ? 1e9 : 2, title: '<b>x</b>'.repeat(100) };

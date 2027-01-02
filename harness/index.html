@@ -27,6 +27,9 @@
     #big { margin-top: 16px; text-align: center; } #big img { max-width: 100%; box-shadow: 0 4px 24px rgba(0,0,0,.2); background: #fff; }
     #log { font: 12px/1.4 ui-monospace, Consolas, monospace; white-space: pre-wrap; max-height: 260px; overflow: auto; color: #37474f; }
     .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    #checks .warn::before { content: '⚠ '; color: #ef6c00; }
+    progress { width: 100%; height: 10px; } #installBar { display: none; margin-top: 8px; } #installBar.on { display: block; }
+    .notice { white-space: pre-wrap; font-size: 12px; color: #37474f; background: #fffde7; border: 1px solid #fff59d; border-radius: 6px; padding: 6px 8px; }
     @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -49,11 +52,19 @@
           <dt>Heartbeat</dt><dd id="pBeat">–</dd>
           <dt>Memory</dt><dd id="pMem">–</dd>
           <dt>Calls</dt><dd id="pCalls">–</dd>
+          <dt>Offline</dt><dd id="pPack">–</dd>
+          <dt>Update</dt><dd id="pUpdate">–</dd>
+          <dt>Settings</dt><dd id="pSettings">–</dd>
         </dl>
+        <div id="pNotice"></div>
+        <div id="installBar"><progress id="installProgress" max="1" value="0"></progress><small id="installText"></small></div>
         <div class="row">
           <button id="restart">Restart</button>
           <button id="enable">Turn back on</button>
           <button id="freeze" title="Asks the plugin to call a method that doesn't exist, then checks errors come back">Error check</button>
+          <button id="verify" title="Asks the plugin's service worker whether every file of the package is stored">Check offline files</button>
+          <button id="updateNow" title="Downloads a waiting update; it's used from the next start">Update now</button>
+          <button id="revert" title="Goes back to the build before the last update">Go back a version</button>
         </div>
       </div>
       <div class="card"><h2>Contract checks</h2><ul id="checks"><li>Load a plugin and open a file.</li></ul></div>
@@ -66,19 +77,32 @@
     </div>
   </main>
   <script type="module">
-    import { PluginHost, documentConverterFor, handlesFile } from '../mmc-host.js';
+    import { PluginHost, documentConverterFor, handlesFile, providesOf } from '../mmc-host.js';
 
     const $ = (id) => document.getElementById(id);
     const logEl = $('log');
     const log = (m) => { logEl.textContent += `${new Date().toISOString().slice(11, 23)} ${m}\n`; logEl.scrollTop = 1e9; };
     const host = new PluginHost({
-      hostName: 'myMediaCaster plugin harness', hostVersion: '1.1.0', log,
+      hostName: 'myMediaCaster plugin harness', hostVersion: '1.2.0', log,
       storage: sessionStorage, storageKey: 'mmc.harness.plugins',
       onMisbehave: (p, reason) => log(`!! ${p.name} turned off: ${reason}`),
-      onStatus: () => show()
+      onStatus: () => show(),
+      onLifecycle: (p, name, data) => {
+        window.harness.lifecycle.push({ name, data });
+        if (name === 'installprogress') {
+          $('installBar').className = 'on';
+          $('installProgress').value = data.total ? data.loaded / data.total : 0;
+          $('installText').textContent = `Installing… ${mb(data.loaded)} of ${mb(data.total)}`;
+          return;
+        }
+        if (name === 'updateprogress') return;
+        log(`${name} ${JSON.stringify(data)}`);
+        show();
+      }
     });
+    const mb = (n) => `${(n / 1048576).toFixed(1)} MB`;
     let plugin = null, conv = null, doc = null;
-    window.harness = { host, get plugin() { return plugin; }, get doc() { return doc; }, results: [] };
+    window.harness = { host, get plugin() { return plugin; }, get doc() { return doc; }, results: [], lifecycle: [] };
 
     function show() {
       if (!plugin) return;
@@ -91,15 +115,62 @@
       $('pBeat').textContent = plugin.stats.latencyMs == null ? '–' : `${plugin.stats.latencyMs} ms`;
       $('pMem').textContent = plugin.stats.memoryMB == null ? 'not reported' : `${plugin.stats.memoryMB} MB`;
       $('pCalls').textContent = `${plugin.stats.calls} (${plugin.stats.timeouts.length} timed out)`;
+      const pk = plugin.pack;
+      $('pPack').textContent = !pk ? '–' : pk.state === 'installed' ? `installed, build ${pk.build}, ${mb(pk.size || 0)}`
+        : pk.state === 'not-installed' ? `not installed (${mb(pk.size || 0)})` : `online only${pk.reason ? ` (${pk.reason})` : ''}`;
+      const up = plugin.update;
+      $('pUpdate').textContent = !up ? 'none' : up.state === 'available' ? `available: ${up.version || up.build} (${mb(up.size || 0)})`
+        : up.state === 'downloading' ? `downloading ${mb(up.loaded || 0)} of ${mb(up.total || 0)}` : `ready: ${up.version || up.build}, used from the next start`;
+      $('pSettings').textContent = (m.settings || []).map((x) => `${x.label} (${x.type}, default ${x.default})`).join('; ') || 'none';
+      $('pNotice').innerHTML = '';
+      if (m.notice) {
+        const n = document.createElement('div');
+        n.className = 'notice';
+        n.textContent = [m.notice.title, m.notice.text, m.notice.licence, m.notice.url].filter(Boolean).join('\n');
+        $('pNotice').append(n);
+      }
+      if (plugin.status === 'ready') $('installBar').className = '';
     }
     setInterval(show, 1000);
 
     const checks = [];
+    // ok: true, false, or 'warn' (works, but should be fixed before publishing)
     const check = (name, ok, detail = '') => {
       checks.push({ name, ok, detail });
       window.harness.results.push({ name, ok, detail });
-      $('checks').innerHTML = checks.map((c) => `<li class="${c.ok ? 'ok' : 'bad'}">${c.name}${c.detail ? ` <small>(${c.detail})</small>` : ''}</li>`).join('');
+      $('checks').innerHTML = '';
+      for (const c of checks) {
+        const li = document.createElement('li');
+        li.className = c.ok === 'warn' ? 'warn' : c.ok ? 'ok' : 'bad';
+        li.textContent = c.name;
+        if (c.detail) { const sm = document.createElement('small'); sm.textContent = ` (${c.detail})`; li.append(sm); }
+        $('checks').append(li);
+      }
     };
+
+    const sha256 = async (buf) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buf)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+    /** The harness (not the app) may read the plugin's files with CORS, to check its package list against them. */
+    async function checkPack(url) {
+      const packUrl = new URL('mmc-pack.json', url).href;
+      const r = await fetch(packUrl, { cache: 'no-store' }).catch(() => null);
+      if (!r || !r.ok) { check('Has a package list for offline use (mmc-pack.json)', 'warn', 'none: the plugin works online only. Run node tools/pack.mjs <folder>'); return null; }
+      const pack = await r.json();
+      const sw = await fetch(new URL('mmc-sw.js', url), { method: 'HEAD', cache: 'no-store' }).catch(() => null);
+      check('mmc-sw.js sits next to the page', !!(sw && sw.ok), sw ? `HTTP ${sw.status}` : 'not reachable');
+      const bad = [];
+      let total = 0;
+      for (const f of pack.files) {
+        const fr = await fetch(new URL(f.path, packUrl), { cache: 'no-store' }).catch(() => null);
+        if (!fr || !fr.ok) { bad.push(`${f.path} missing`); continue; }
+        const buf = await fr.arrayBuffer();
+        total += buf.byteLength;
+        if (buf.byteLength !== f.size || (await sha256(buf)) !== f.hash) bad.push(`${f.path} changed`);
+      }
+      check('The package list matches the files', !bad.length, bad.length ? bad.slice(0, 5).join(', ') + (bad.length > 5 ? ` and ${bad.length - 5} more` : '') + ': run pack.mjs again'
+        : `build ${pack.build}, ${pack.files.length} files, ${mb(total)}`);
+      return pack;
+    }
 
     async function loadPlugin(url) {
       checks.length = 0; $('pages').innerHTML = ''; $('big').innerHTML = '';
@@ -108,13 +179,31 @@
         const t0 = performance.now();
         const info = await host.probe(url); // what the app does when you add a plugin: load it, ask what it is
         check('Answers as a plugin, with a valid manifest', true, `${info.manifest.id} ${info.manifest.version}, SDK ${info.sdk}, ${Math.round(performance.now() - t0)} ms`);
+        check('Probing installs nothing', !info.pack || info.pack.state === 'not-installed', info.pack ? `${info.pack.state}, ${mb(info.pack.size || 0)} to install` : 'no package list');
+        const pack = await checkPack(info.url);
         plugin = host.install(info.url, info.manifest);
-        conv = documentConverterFor(plugin);
+        const doc = providesOf(plugin.manifest, 'mmc.document-converter/1');
+        conv = doc ? documentConverterFor(plugin) : null;
         const t1 = performance.now();
         await plugin.start();
-        check('Starts and connects', true, `${Math.round(performance.now() - t1)} ms`);
-        check('Says which methods it has', ['open', 'pageSize', 'render', 'thumbnail', 'close'].every((x) => plugin.methods.includes(x)), plugin.methods.join(', '));
+        check('Starts and connects', true, `${Math.round(performance.now() - t1)} ms${plugin.pack && plugin.pack.first ? ', first install included' : ''}`);
+        const need = {
+          'mmc.document-converter/1': ['open', 'pageSize', 'render', 'thumbnail', 'close'],
+          'mmc.media-converter/1': ['probe', 'open', 'readSegment', 'close']
+        };
+        for (const e of plugin.manifest.provides) {
+          check(`Has the methods of ${e.interface}`, (need[e.interface] || []).every((x) => plugin.methods.includes(x)), plugin.methods.join(', '));
+        }
+        if (pack) {
+          const pk = plugin.pack || {};
+          check('Installed for offline use', pk.state === 'installed' && pk.build === pack.build, `${pk.state || 'no answer'}${pk.build ? `, build ${pk.build}` : ''}${pk.reason ? `, ${pk.reason}` : ''}`);
+          if (pk.state === 'installed') {
+            const v = await plugin.verifyPack();
+            check('Every file is stored for offline use', !v.missing.length, v.missing.length ? `missing: ${v.missing.slice(0, 5).join(', ')}` : `${v.files} files`);
+          }
+        }
         show();
+        window.harness.loadChecks = checks.length; // a file's checks come after these
       } catch (e) {
         check('Loads', false, e.message);
         log(e.message);
@@ -123,7 +212,8 @@
 
     async function openFile(file) {
       if (!plugin) return log('Load a plugin first');
-      checks.splice(3); $('pages').innerHTML = ''; $('big').innerHTML = '';
+      if (!conv) return log('This harness page tries document converters; a media-converter page follows');
+      checks.splice(window.harness.loadChecks || checks.length); $('pages').innerHTML = ''; $('big').innerHTML = '';
       check(`Handles ${file.name}`, handlesFile(plugin.manifest, file), file.type || 'no MIME type');
       try {
         if (doc && doc.close) await doc.close();
@@ -161,6 +251,22 @@
     $('load').onclick = () => loadPlugin($('pluginUrl').value.trim());
     $('restart').onclick = () => plugin && (plugin.stop(), plugin.start());
     $('enable').onclick = () => plugin && plugin.setEnabled(true);
+    $('verify').onclick = async () => {
+      if (!plugin) return;
+      const v = await plugin.verifyPack().catch((e) => ({ error: e.message }));
+      log(`verify: ${JSON.stringify(v)}`);
+    };
+    $('updateNow').onclick = async () => {
+      if (!plugin) return;
+      log('Updating…');
+      const r = await plugin.downloadUpdate().catch((e) => ({ error: e.message }));
+      log(`update: ${JSON.stringify(r)}`);
+    };
+    $('revert').onclick = async () => {
+      if (!plugin) return;
+      const r = await plugin.revert().catch((e) => ({ error: e.message }));
+      log(`revert: ${JSON.stringify(r)}`);
+    };
     $('freeze').onclick = async () => {
       if (!plugin) return;
       const err = await plugin.call('noSuchMethod').then(() => null, (e) => e);

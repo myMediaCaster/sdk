@@ -1,5 +1,5 @@
 /**
- * myMediaCaster plugin SDK: the host side. Version 1.1.0. MIT licence.
+ * myMediaCaster plugin SDK: the host side. Version 1.2.0. MIT licence.
  * The same file is used by the myMediaCaster app (staging/phoenix/js/mmc-host.js) and the dev harness.
  *
  * A plugin is added by the URL of its page. Nothing is fetched with CORS: the host loads the page in a sandboxed
@@ -16,11 +16,19 @@
  *
  * Protocol (API 1), all hidden behind the two SDK files:
  *   plugin -> parent (window.postMessage): {mmc:1, type:'hello', sdk, interface}, repeated until connected
- *   host -> plugin (to the plugin page's origin only): {mmc:1, type:'connect', api:1, host}, with a MessagePort
+ *   host -> plugin (to the plugin page's origin only): {mmc:1, type:'connect', api:1, host, mode}, with a MessagePort;
+ *     mode 'probe' (only say what you are; install nothing) or 'run'
  *   then over the port only:
  *     host -> plugin: {t:'call', id, method, args} {t:'get', id, name} {t:'set', id, name, value} {t:'ping', id}
- *     plugin -> host: {t:'ready', manifest, interface, methods, properties, sdk} {t:'result', id, value}
+ *                     {t:'pack', id, cmd: 'update'|'revert'|'verify'}
+ *     plugin -> host: {t:'ready', manifest, interface, methods, properties, sdk, pack} {t:'result', id, value}
  *                     {t:'error', id, message, code} {t:'event', name, data} {t:'prop', name, value} {t:'pong', id, memoryMB}
+ *                     {t:'life', name, data}: installprogress, installed, installfailed, updateavailable, updateprogress,
+ *                     updateready (sent by the SDK, also before 'ready' while the plugin installs)
+ *
+ * Offline install (SDK 1.2): a plugin with an mmc-pack.json installs all its files on first use before it sends
+ * 'ready'; while installprogress keeps arriving the start time-out waits. plugin.pack says what's installed;
+ * plugin.update() downloads a waiting (big) update, plugin.revert() goes back to the previous build.
  *
  * Security: what a plugin can and can't do
  *   - It must be on another site than the app (Chrome then gives it its own process, and it shares no storage or
@@ -43,9 +51,10 @@
  * Turning it off removes its iframe, which ends its process (it's on another site), and is remembered.
  */
 
-export const HOST_SDK_VERSION = '1.1.0';
+export const HOST_SDK_VERSION = '1.2.0';
 export const API_VERSION = 1;
-export const KNOWN_INTERFACES = ['mmc.document-converter/1'];
+export const KNOWN_INTERFACES = ['mmc.document-converter/1', 'mmc.media-converter/1'];
+export const LIFECYCLE_EVENTS = ['installprogress', 'installed', 'installfailed', 'updateavailable', 'updateprogress', 'updateready'];
 
 export const DEFAULT_LIMITS = {
     startMs: 20000,           // load + handshake
@@ -62,7 +71,13 @@ export const DEFAULT_LIMITS = {
 
 const STORE_KEY = 'mmc.plugins';
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
-const MESSAGE_KINDS = new Set(['ready', 'result', 'error', 'pong', 'event', 'prop']);
+const MESSAGE_KINDS = new Set(['ready', 'result', 'error', 'pong', 'event', 'prop', 'life']);
+// Per interface: the outputs a plugin may list (and the default), and its categories (the first is the default).
+const INTERFACE_RULES = {
+    'mmc.document-converter/1': { outputs: IMAGE_TYPES, defaultOutputs: ['image/png'], categories: ['document', 'image'] },
+    'mmc.media-converter/1': { outputs: ['avc', 'aac', 'mp3'], defaultOutputs: ['avc', 'aac'], categories: ['video', 'audio'] }
+};
+const SETTING_TYPES = ['boolean', 'choice', 'number', 'text'];
 
 // Every powerful feature, denied to the plugin's frame (unknown names are ignored by the browser).
 const DENY_FEATURES = ['accelerometer', 'ambient-light-sensor', 'attribution-reporting', 'autoplay', 'bluetooth', 'browsing-topics',
@@ -108,25 +123,25 @@ const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 /**
  * Checks a manifest a plugin sent. Returns {ok, errors, manifest} with only the fields we use, cleaned and bounded.
  * pluginUrl: where the plugin was loaded from (its icon must be on that origin).
+ *
+ * A plugin implements one interface (interface, handles, category, outputs at the top), or several: provides is a
+ * list of {interface, handles, category, outputs}, and the top-level fields then describe the first of them.
  */
 export function validateManifest(m, pluginUrl) {
     const errors = [];
     if (!m || typeof m !== 'object') return { ok: false, errors: ['It sent no description of itself (manifest)'] };
     const need = (k, max) => { if (!str(m[k], max)) errors.push(`"${k}" is missing`); };
-    need('id', 100); need('name', 60); need('version', 30); need('interface', 60);
+    need('id', 100); need('name', 60); need('version', 30);
     if (m.manifestVersion !== undefined && m.manifestVersion !== 1) errors.push('"manifestVersion" must be 1');
     if (m.id && !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(m.id)) errors.push('"id" must be reverse-DNS, e.g. com.example.pdf');
-    if (m.interface && !KNOWN_INTERFACES.includes(m.interface)) errors.push(`It implements "${str(m.interface, 60)}", which this app doesn't know`);
-    const h = m.handles && typeof m.handles === 'object' ? m.handles : {};
-    const exts = (Array.isArray(h.extensions) ? h.extensions : []).filter((x) => typeof x === 'string').slice(0, 50);
-    const mimes = (Array.isArray(h.mimeTypes) ? h.mimeTypes : []).filter((x) => typeof x === 'string').slice(0, 50);
-    if (!exts.length && !mimes.length) errors.push('It doesn\'t say which files it opens ("handles")');
-    if (exts.some((x) => !/^[a-z0-9]{1,10}$/.test(x))) errors.push('extensions are lower case, without the dot');
-    if (mimes.some((x) => !/^[a-z0-9.+-]+\/([a-z0-9.+-]+|\*)$/i.test(x))) errors.push('mimeTypes must look like type/subtype');
-    // Nobody takes over everything: no "*/*" and no catch-all for video or audio (the app plays those itself).
-    if (mimes.some((x) => /^(\*|video|audio)\//i.test(x))) errors.push('A plugin can\'t claim all files, all video or all audio');
-    const outputs = Array.isArray(m.outputs) && m.outputs.length ? m.outputs : ['image/png'];
-    if (outputs.some((o) => !IMAGE_TYPES.includes(o))) errors.push('"outputs" may list image/png, image/jpeg, image/webp');
+
+    const entries = (Array.isArray(m.provides) && m.provides.length ? m.provides.slice(0, 8) : [m])
+        .map((e) => checkEntry(e && typeof e === 'object' ? e : {}, errors));
+    if (!entries.length || !entries[0].interface) errors.push('"interface" is missing');
+    if (m.interface && entries[0] && m.interface !== entries[0].interface) errors.push('"interface" must be the first interface in "provides"');
+    if (new Set(entries.map((e) => e.interface)).size !== entries.length) errors.push('"provides" lists an interface twice');
+    const first = entries[0] || { interface: '', category: 'document', handles: { extensions: [], mimeTypes: [], fallback: false }, outputs: [] };
+
     let icon = null;
     if (m.icon) {
         try {
@@ -134,24 +149,109 @@ export function validateManifest(m, pluginUrl) {
             if (u.origin === new URL(pluginUrl).origin) icon = u.href; // only from its own site
         } catch (e) { /* no icon */ }
     }
-    const homepage = (() => { try { const u = new URL(m.homepage); return u.protocol === 'https:' ? u.href : null; } catch (e) { return null; } })();
+    const https = (v) => { try { const u = new URL(v); return u.protocol === 'https:' ? u.href : null; } catch (e) { return null; } };
     const manifest = {
         manifestVersion: 1,
         id: str(m.id, 100),
         name: str(m.name, 60),
         version: str(m.version, 30),
-        interface: str(m.interface, 60),
+        interface: first.interface,
         description: str(m.description, 300),
         author: str(m.author, 80),
         license: str(m.license, 40),
-        homepage,
+        homepage: https(m.homepage),
         icon,
-        category: m.category === 'image' ? 'image' : 'document',
-        handles: { extensions: exts, mimeTypes: mimes.map((x) => x.toLowerCase()) },
-        outputs: outputs.filter((o) => IMAGE_TYPES.includes(o)),
+        category: first.category,
+        handles: first.handles,
+        outputs: first.outputs,
+        provides: entries,
+        notice: checkNotice(m.notice, errors, https),
+        settings: checkSettings(m.settings, errors),
         permissions: (Array.isArray(m.permissions) ? m.permissions : []).filter((p) => typeof p === 'string').slice(0, 10).map((p) => str(p, 40))
     };
     return { ok: !errors.length, errors, manifest };
+}
+
+/** One interface a plugin implements: {interface, category, handles: {extensions, mimeTypes, fallback}, outputs}. */
+function checkEntry(e, errors) {
+    const iface = str(e.interface, 60);
+    const rules = INTERFACE_RULES[iface];
+    if (iface && !rules) errors.push(`It implements "${iface}", which this app doesn't know`);
+    const h = e.handles && typeof e.handles === 'object' ? e.handles : {};
+    const exts = (Array.isArray(h.extensions) ? h.extensions : []).filter((x) => typeof x === 'string').slice(0, 50);
+    const mimes = (Array.isArray(h.mimeTypes) ? h.mimeTypes : []).filter((x) => typeof x === 'string').slice(0, 50);
+    if (!exts.length && !mimes.length) errors.push(`It doesn't say which files it opens ("handles"${iface ? ` for ${iface}` : ''})`);
+    if (exts.some((x) => !/^[a-z0-9]{1,10}$/.test(x))) errors.push('extensions are lower case, without the dot');
+    if (mimes.some((x) => !/^[a-z0-9.+-]+\/([a-z0-9.+-]+|\*)$/i.test(x))) errors.push('mimeTypes must look like type/subtype');
+    // Nobody takes over everything: no "*/*" and no catch-all for video or audio (the app plays those itself).
+    // A plugin that reads many formats says fallback: true instead, and is asked last (only for files nothing else plays).
+    if (mimes.some((x) => /^(\*|video|audio)\//i.test(x) && x.endsWith('/*'))) errors.push('A plugin can\'t claim all files, all video or all audio (use handles.fallback)');
+    const allowed = rules ? rules.outputs : IMAGE_TYPES;
+    const outputs = Array.isArray(e.outputs) && e.outputs.length ? e.outputs : (rules ? rules.defaultOutputs : ['image/png']);
+    if (outputs.some((o) => !allowed.includes(o))) errors.push(`"outputs" may list ${allowed.join(', ')}`);
+    const categories = rules ? rules.categories : ['document', 'image'];
+    return {
+        interface: iface,
+        category: categories.includes(e.category) ? e.category : categories[0],
+        handles: { extensions: exts, mimeTypes: mimes.map((x) => x.toLowerCase()), fallback: h.fallback === true },
+        outputs: outputs.filter((o) => allowed.includes(o))
+    };
+}
+
+/** notice: {title, text, licence?, url?}, shown to the user before the plugin is first used. */
+function checkNotice(n, errors, https) {
+    if (n == null || n === false) return null;
+    if (typeof n !== 'object' || !str(n.text, 600)) { errors.push('"notice" needs at least a text'); return null; }
+    if (typeof n.text === 'string' && n.text.trim().length > 600) errors.push('"notice.text" is longer than 600 characters');
+    return { title: str(n.title, 60), text: str(n.text, 600), licence: str(n.licence, 40) || null, url: https(n.url) };
+}
+
+/** settings: up to 20 {key, type, label, default, description?, options? (choice), min/max/step? (number)}. */
+function checkSettings(list, errors) {
+    if (list == null) return [];
+    if (!Array.isArray(list)) { errors.push('"settings" must be a list'); return []; }
+    if (list.length > 20) errors.push('At most 20 settings');
+    const out = [];
+    const keys = new Set();
+    for (const x of list.slice(0, 20)) {
+        if (!x || typeof x !== 'object') { errors.push('A setting must be an object'); continue; }
+        if (!SETTING_TYPES.includes(x.type)) continue; // a type this app doesn't know yet: not shown
+        const key = typeof x.key === 'string' && /^[a-zA-Z][\w-]{0,39}$/.test(x.key) ? x.key : null;
+        const bad = (why) => errors.push(`Setting "${str(x.key, 40) || '?'}": ${why}`);
+        if (!key) { bad('"key" must be a short name (letters, digits, - and _)'); continue; }
+        if (keys.has(key)) { bad('the key is used twice'); continue; }
+        keys.add(key);
+        const s = { key, type: x.type, label: str(x.label, 60), description: str(x.description, 200) || null };
+        if (!s.label) { bad('"label" is missing'); continue; }
+        if (x.type === 'boolean') {
+            if (typeof x.default !== 'boolean') { bad('"default" must be true or false'); continue; }
+            s.default = x.default;
+        } else if (x.type === 'choice') {
+            const opts = (Array.isArray(x.options) ? x.options : []).slice(0, 20)
+                .filter((o) => o && typeof o.value === 'string' && o.value.length <= 40)
+                .map((o) => ({ value: o.value, label: str(o.label, 60) || o.value }));
+            if (opts.length < 2) { bad('a choice needs at least two options'); continue; }
+            if (!opts.some((o) => o.value === x.default)) { bad('"default" must be one of the options'); continue; }
+            s.options = opts; s.default = x.default;
+        } else if (x.type === 'number') {
+            const num = (v) => (Number.isFinite(v) ? v : null);
+            s.min = num(x.min); s.max = num(x.max); s.step = num(x.step);
+            if (!Number.isFinite(x.default) || (s.min != null && x.default < s.min) || (s.max != null && x.default > s.max)) { bad('"default" must be a number within min and max'); continue; }
+            s.default = x.default;
+        } else {
+            if (typeof x.default !== 'string') { bad('"default" must be text'); continue; }
+            s.default = x.default.slice(0, 200);
+        }
+        out.push(s);
+    }
+    return out;
+}
+
+/** The entry of a manifest for one interface ({interface, category, handles, outputs}), or null. */
+export function providesOf(manifest, iface) {
+    const list = manifest.provides && manifest.provides.length ? manifest.provides
+        : [{ interface: manifest.interface, category: manifest.category, handles: manifest.handles, outputs: manifest.outputs }];
+    return iface ? list.find((e) => e.interface === iface) || null : list[0];
 }
 
 /** 'image/png' | 'image/jpeg' | 'image/webp' from a file's first 12 bytes, or null. */
@@ -164,12 +264,31 @@ export function sniffImage(h) {
 
 const extOf = (name) => ((name || '').split('.').pop() || '').toLowerCase();
 
-export function handlesFile(manifest, file) {
+/** Whether the manifest names this file (by extension or MIME type), for one interface or any. Fallback doesn't count. */
+export function handlesFile(manifest, file, iface = null) {
+    const entries = iface ? [providesOf(manifest, iface)].filter(Boolean) : (manifest.provides && manifest.provides.length ? manifest.provides : [providesOf(manifest)]);
+    return entries.some((e) => namesFile(e.handles || {}, file));
+}
+
+function namesFile(h, file) {
     const ext = extOf(file.name);
     const type = (file.type || '').toLowerCase();
-    const h = manifest.handles || {};
     if (ext && (h.extensions || []).includes(ext)) return true;
     return !!type && (h.mimeTypes || []).some((m) => m === type || (m.endsWith('/*') && type.startsWith(m.slice(0, -1))));
+}
+
+/** The pack description a plugin sends with 'ready', cleaned. */
+function cleanPack(p) {
+    if (!p || typeof p !== 'object') return null;
+    const states = ['installed', 'online', 'not-installed'];
+    return {
+        state: states.includes(p.state) ? p.state : 'online',
+        build: typeof p.build === 'string' ? p.build.slice(0, 40) : null,
+        version: typeof p.version === 'string' ? p.version.slice(0, 30) : null,
+        size: Number.isFinite(p.size) && p.size >= 0 ? p.size : null,
+        reason: typeof p.reason === 'string' ? p.reason.slice(0, 40) : null,
+        first: p.first === true
+    };
 }
 
 export class PluginError extends Error {
@@ -188,6 +307,11 @@ export class Plugin {
         this.properties = {};
         this.generation = 0;           // goes up on every (re)start: documents from an older one are gone
         this.stats = { latencyMs: null, memoryMB: null, calls: 0, timeouts: [] };
+        // What's installed: {state: 'installed'|'online'|'not-installed', build, version, size, reason?},
+        // and update: null or {state: 'available'|'downloading'|'ready', build, version, size, loaded?}.
+        this.pack = null;
+        this.update = null;
+        this.installing = null;        // {loaded, total} during the first install
         this.listeners = new Map();
         this.pending = new Map();      // id -> {resolve, reject, timer}
         this.queue = [];               // calls waiting for a slot
@@ -221,7 +345,7 @@ export class Plugin {
     }
 
     /** Loads the plugin's page in a sandboxed iframe and connects. Resolves when it's ready. */
-    start() {
+    start(mode = 'run') {
         if (this.status === 'disabled') return Promise.reject(new PluginError(`${this.name} is turned off: ${this.reason}`, 'disabled'));
         if (this.starting) return this.starting;
         if (this.status === 'ready') return Promise.resolve(this);
@@ -246,9 +370,14 @@ export class Plugin {
                 this.setStatus('failed', message);
                 reject(new PluginError(message, code));
             };
-            const timer = setTimeout(() => fail(this.manifest
-                ? `${this.name} didn't start within ${Math.round(L.startMs / 1000)} s. Are you online?`
-                : 'That page didn\'t answer as a myMediaCaster plugin', 'start-timeout'), L.startMs);
+            let timer;
+            const arm = () => {
+                clearTimeout(timer);
+                timer = setTimeout(() => fail(this.manifest
+                    ? `${this.name} didn't start within ${Math.round(L.startMs / 1000)} s. Are you online?`
+                    : 'That page didn\'t answer as a myMediaCaster plugin', 'start-timeout'), L.startMs);
+            };
+            arm();
             const onHello = (e) => {
                 if (e.source !== frame.contentWindow || e.origin !== this.origin) return;
                 const d = e.data;
@@ -258,11 +387,12 @@ export class Plugin {
                 this.port = ch.port1;
                 this.port.onmessage = (m) => this.receive(m.data, { resolve, fail });
                 this.port.start();
-                frame.contentWindow.postMessage({ mmc: API_VERSION, type: 'connect', api: API_VERSION,
+                frame.contentWindow.postMessage({ mmc: API_VERSION, type: 'connect', api: API_VERSION, mode,
                     host: { name: this.host.hostName, version: this.host.hostVersion } }, this.origin, [ch.port2]);
             };
             const cleanup = () => { clearTimeout(timer); window.removeEventListener('message', onHello); };
-            this.handshake = { cleanup };
+            // While the first install makes progress, the start time-out waits.
+            this.handshake = { cleanup, progress: arm };
             // Torn down (turned off) while still starting: fail the start too.
             this.abortStart = (err) => { cleanup(); reject(err); };
             window.addEventListener('message', onHello);
@@ -293,6 +423,8 @@ export class Plugin {
                 this.methods = (Array.isArray(msg.methods) ? msg.methods : []).filter((x) => typeof x === 'string').slice(0, 100);
                 this.properties = msg.properties && typeof msg.properties === 'object' ? { ...msg.properties } : {};
                 this.sdkVersion = String(msg.sdk || '').slice(0, 20);
+                this.pack = cleanPack(msg.pack);
+                this.installing = null;
                 this.generation++;
                 this.lastPong = performance.now();
                 this.startHeartbeat();
@@ -341,7 +473,64 @@ export class Plugin {
                 this.properties[msg.name] = msg.value;
                 this.fire('propertychange', { name: msg.name, value: msg.value });
                 return;
+            case 'life':
+                this.lifecycle(msg.name, msg.data);
+                return;
         }
+    }
+
+    /** Install and update events from the SDK: kept in pack / update / installing, and passed on as events. */
+    lifecycle(name, raw) {
+        if (!LIFECYCLE_EVENTS.includes(name)) return;
+        const d = raw && typeof raw === 'object' ? raw : {};
+        const n = (v) => (Number.isFinite(v) && v >= 0 ? v : 0);
+        const text = (v, max) => (typeof v === 'string' ? v.slice(0, max) : null);
+        let data;
+        switch (name) {
+            case 'installprogress':
+                data = { loaded: n(d.loaded), total: n(d.total) };
+                this.installing = data;
+                if (this.status === 'starting' && this.handshake && this.handshake.progress) this.handshake.progress();
+                break;
+            case 'installed':
+                data = { version: text(d.version, 30), build: text(d.build, 40), size: n(d.size) };
+                break;
+            case 'installfailed':
+                data = { reason: text(d.reason, 40) || 'failed', message: text(d.message, 300) };
+                break;
+            case 'updateavailable':
+                data = { version: text(d.version, 30), build: text(d.build, 40), size: n(d.size) };
+                this.update = { state: 'available', ...data };
+                break;
+            case 'updateprogress':
+                data = { loaded: n(d.loaded), total: n(d.total) };
+                this.update = { ...(this.update || {}), state: 'downloading', ...data };
+                break;
+            case 'updateready':
+                data = { version: text(d.version, 30), build: text(d.build, 40) };
+                this.update = { ...(this.update || {}), state: 'ready', ...data };
+                break;
+        }
+        this.fire(name, data);
+        this.host.onLifecycle(this, name, data);
+    }
+
+    /** Downloads a waiting update (big updates wait for this). Resolves when it's ready; it's used from the next start. */
+    downloadUpdate() {
+        return this.request({ t: 'pack', cmd: 'update' }, 30 * 60000);
+    }
+
+    /** Goes back to the build before the last update (e.g. the user declined its changed notice), and restarts. */
+    async revert() {
+        const r = await this.request({ t: 'pack', cmd: 'revert' });
+        this.update = null;
+        this.stop();
+        return r;
+    }
+
+    /** Checks that every file of the installed build is stored: {build, files, missing}. */
+    verifyPack() {
+        return this.request({ t: 'pack', cmd: 'verify' }, 60000);
     }
 
     /** A plugin's own event (e.g. 'progress'). */
@@ -402,10 +591,10 @@ export class Plugin {
     get(name) { return this.request({ t: 'get', name }); }
     set(name, value) { return this.request({ t: 'set', name, value }); }
 
-    async request(msg) {
+    async request(msg, timeoutMs = 10000) {
         if (this.status !== 'ready') await this.start();
         return new Promise((resolve, reject) => {
-            this.queue.push({ kind: 'raw', msg, resolve, reject, timeoutMs: 10000 });
+            this.queue.push({ kind: 'raw', msg, resolve, reject, timeoutMs });
             this.pump();
         });
     }
@@ -491,7 +680,7 @@ export class Plugin {
 
 export class PluginHost {
     constructor({ hostName = 'myMediaCaster', hostVersion = '', container = document.body, limits = {}, log = console.log,
-        onMisbehave = () => {}, onStatus = () => {}, storage = window.localStorage, storageKey = STORE_KEY } = {}) {
+        onMisbehave = () => {}, onStatus = () => {}, onLifecycle = () => {}, storage = window.localStorage, storageKey = STORE_KEY } = {}) {
         this.hostName = hostName;
         this.hostVersion = hostVersion;
         this.container = container;
@@ -499,6 +688,7 @@ export class PluginHost {
         this.log = log;
         this.onMisbehave = onMisbehave;
         this.onStatus = onStatus;
+        this.onLifecycle = onLifecycle;
         this.storage = storage;
         this.storageKey = storageKey;
         this.plugins = new Map(); // id -> Plugin
@@ -547,8 +737,8 @@ export class PluginHost {
         const p = new Plugin(this, url, null);
         p.setStatus = (status, reason) => { p.status = status; p.reason = reason; }; // quiet while probing
         try {
-            await p.start();
-            return { url, origin: p.origin, manifest: p.manifest, sdk: p.sdkVersion, methods: p.methods };
+            await p.start('probe'); // the plugin only says what it is; nothing is installed
+            return { url, origin: p.origin, manifest: p.manifest, sdk: p.sdkVersion, methods: p.methods, pack: p.pack };
         } finally {
             p.teardown();
         }
@@ -590,13 +780,23 @@ export class PluginHost {
         return [...this.plugins.values()].filter((p) => p !== plugin && p.status === 'ready' && siteOf(p.url) === site);
     }
 
-    /** The enabled plugin that handles this file (a File or {name, type}), or null. */
+    /** The enabled plugin that names this file (a File or {name, type}), for an interface or any; or null. */
     find(file, iface = null) {
         for (const p of this.plugins.values()) {
-            if (!p.enabled || (iface && p.manifest.interface !== iface)) continue;
-            if (handlesFile(p.manifest, file)) return p;
+            if (p.enabled && handlesFile(p.manifest, file, iface)) return p;
         }
         return null;
+    }
+
+    /**
+     * Enabled plugins that offer to try files nothing else plays (handles.fallback) for an interface, to ask last
+     * (e.g. with probe(file)), after every player and every plugin that names the file.
+     */
+    fallbacks(iface) {
+        return [...this.plugins.values()].filter((p) => {
+            const e = p.enabled && providesOf(p.manifest, iface);
+            return !!(e && e.handles.fallback);
+        });
     }
 }
 
@@ -607,7 +807,8 @@ export class PluginHost {
  */
 export function documentConverterFor(plugin) {
     const L = plugin.host.limits;
-    const outputType = () => (plugin.manifest.outputs.includes('image/png') ? 'image/png' : plugin.manifest.outputs[0]);
+    const entry = () => providesOf(plugin.manifest, 'mmc.document-converter/1') || providesOf(plugin.manifest);
+    const outputType = () => (entry().outputs.includes('image/png') ? 'image/png' : entry().outputs[0]);
     // An image is what its first bytes say, not what its label says. We hand on a copy with the type we found.
     const checkBlob = async (b) => {
         const bad = () => new PluginError(`${plugin.name} returned something that isn't a PNG, JPEG or WebP image`, 'bad-output');
@@ -637,9 +838,9 @@ export function documentConverterFor(plugin) {
     return {
         get id() { return plugin.manifest.id; },
         get name() { return plugin.manifest.name; },
-        get category() { return plugin.manifest.category || 'document'; },
-        get extensions() { return plugin.manifest.handles.extensions; },
-        get mimeTypes() { return plugin.manifest.handles.mimeTypes; },
+        get category() { return entry().category || 'document'; },
+        get extensions() { return entry().handles.extensions; },
+        get mimeTypes() { return entry().handles.mimeTypes; },
         plugin,
         async open(file) {
             let r = checkOpen(await plugin.call('open', file));

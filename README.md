@@ -14,12 +14,15 @@ The reference plugins are the [PDF viewer](https://github.com/myMediaCaster/pdf-
 | File | For |
 |---|---|
 | `mmc-plugin.js` | Your plugin: `MMC.documentConverter()`, `MMC.plugin()`, helpers |
+| `mmc-sw.js` | Copy it next to your `index.html`: your plugin then installs for offline use and updates itself (below) |
 | `mmc-host.js` | The app (and the harness): loads plugins, connects, watches them |
 | `helpers/html-pages.js` | For formats that become HTML (text, Markdown, Word, e-books): lay it out, `freezeLayout`, `paginate` into pages, `rasterize` a page to an image, or `htmlPages()` for the whole converter. Used by the text and office plugins |
 | `interfaces/document-converter.md` | The interface: manifest, methods, events, limits |
+| `interfaces/media-converter.md` | Proposed: video and audio the browser can't play, as H.264/AAC packets the app streams |
 | `types/mmc.d.ts` | TypeScript types for both sides |
 | `harness/` | A test page: load your plugin, drop a file, see every page and the contract checks. `test-plugins/` has a misbehaving and a hostile plugin |
-| `tools/dev-server.mjs` | A static server with CORS, for working locally |
+| `tools/dev-server.mjs` | A static server with CORS, for working locally (`MMC_HEADERS` adds headers) |
+| `tools/pack.mjs` | Writes `mmc-pack.json`, the list of your plugin's files for offline install and updates |
 
 ## Build your first plugin (10 minutes)
 
@@ -86,6 +89,44 @@ node path/to/sdk/tools/dev-server.mjs path/to/sdk 8801
 Add a `.txt` file and press Cast: the pages show on the TV.
 
 **Publish** it anywhere static with https. GitHub Pages works: users add `https://you.github.io/text-plugin/`.
+
+## Offline and updates (no code)
+
+1. Copy `mmc-sw.js` next to your `index.html`.
+2. Before each publish, run `node path/to/sdk/tools/pack.mjs <your folder> --version 1.0.0`. It writes
+   `mmc-pack.json`: every file with its size and hash. Files listed in `.mmcpackignore` (one path, folder/ or `*.ext`
+   per line) and dot files are left out. `--check` fails if the list is out of date (for CI).
+
+Then, invisibly to your code:
+- **First use:** every file in the list is downloaded and stored, including ones you only load later (workers, WASM,
+  fonts), before your plugin takes calls. The app shows the progress.
+- **From then on** your plugin opens without a network.
+- **Updates:** each use checks `mmc-pack.json` in the background and downloads only the files that changed. Small
+  updates apply the next time the plugin starts; big ones (over 20 MB) wait until the user chooses to update. Never in
+  the middle of a document.
+
+Without `mmc-pack.json` your plugin still works, online only, and the harness warns about it.
+
+## Notice and settings
+
+- `notice: { title, text, licence?, url? }` in the manifest: shown to the user, with your download size, before your
+  plugin is first used (a licence they should know about, for example). It's asked once, and again only if the text
+  changes.
+- `settings: [...]`: preferences the app shows and stores for you (`boolean`, `choice`, `number`, `text`; at most 20).
+  See `types/mmc.d.ts` `PluginSetting`.
+
+## Several interfaces in one plugin
+
+`provides: [{ interface, handles, category, outputs }, ...]` lists each interface you implement; the rest of the
+manifest is shared, so users install and agree to your plugin once. `handles.fallback: true` also offers you files
+that nothing else in the app plays (asked last, and only once the user has agreed to your plugin).
+
+## Older versions of the app
+
+Your plugin updates the moment you publish it, but people may be on an older myMediaCaster for a while. The SDK
+handles the difference: with an app that doesn't know about offline install, your plugin starts at once and installs
+in the background. Keep `interface` and `handles` at the top of your manifest (for the first interface) even when you
+use `provides`, since older apps read only those; they ignore `notice`, `settings` and `provides`.
 
 ## The plugin side: `mmc-plugin.js`
 
@@ -163,5 +204,5 @@ neighbours go quiet together, the host blames the plugin that was working on a r
 
 ## Licence
 
-The SDK (`mmc-plugin.js`, `mmc-host.js`, types, harness, tools) is MIT, so plugins under any licence, open or closed,
+The SDK (`mmc-plugin.js`, `mmc-sw.js`, `mmc-host.js`, types, harness, tools) is MIT, so plugins under any licence, open or closed,
 can use it.

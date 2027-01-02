@@ -45,6 +45,9 @@ MMC.documentConverter({ manifest, async open(file) { ... } });
 | `outputs` | no | The image types you can make: `image/png`, `image/webp`, `image/jpeg`. Default `["image/png"]`; the app asks for PNG when you list it |
 | `icon` | no | Relative to your page, and on your own origin (others are ignored) |
 | `description`, `author`, `license`, `homepage` | no | Shown to the user when they add the plugin (`homepage` must be https) |
+| `notice` | no | `{ title, text, licence?, url? }`: shown with your download size before first use (text up to 600 characters) |
+| `settings` | no | Preferences the app shows and stores (see the README) |
+| `provides` | no | When the plugin implements more than one interface (see the README) |
 
 **How a user adds your plugin:**
 1. In Settings → Plugins they type the address of your page (e.g. `https://you.github.io/docx-plugin/`).

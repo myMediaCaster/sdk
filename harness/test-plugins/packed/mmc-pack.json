@@ -1,0 +1,28 @@
+{
+ "pack": 1,
+ "build": "41a39a345a54d5b7",
+ "version": "1.0.0",
+ "total": 1070174,
+ "files": [
+  {
+   "path": "extra/data.bin",
+   "size": 1048576,
+   "hash": "1d971dda2b0d57b99507c949b4519e72e341b59398e6b3bfa61899bc852435fd"
+  },
+  {
+   "path": "index.html",
+   "size": 119,
+   "hash": "b0259e3f638029d13736bcc849f9794da2620bbb25cad0543aa4b69ae72f7fbb"
+  },
+  {
+   "path": "plugin.js",
+   "size": 2141,
+   "hash": "289f7a7a4c2713ecb3e44f6cb0e4a724f7dc947b1959de56340d3b5ae56309e0"
+  },
+  {
+   "path": "sdk/mmc-plugin.js",
+   "size": 19338,
+   "hash": "a15d34854f0a70be01bdd36065d9b8689e93683c99d3a2e9c6f64aa5d61fca50"
+  }
+ ]
+}

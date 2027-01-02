@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // A static file server for developing a plugin locally: node tools/dev-server.mjs [folder] [port]
-// It sends Access-Control-Allow-Origin: * like GitHub Pages does, so the app (or the harness) on another origin
-// can read your manifest, and the right types for .mjs, .wasm and .json. No caching, so edits show up at once.
+// It sends Access-Control-Allow-Origin: * like GitHub Pages does, so the harness on another origin can check your
+// package list, and the right types for .mjs, .wasm and .json. No caching, so edits show up at once.
+// MMC_HEADERS adds response headers, e.g. MMC_HEADERS='Origin-Agent-Cluster: ?1' (several: separate with ;;).
 import { createServer } from 'node:http';
 import { createReadStream, statSync } from 'node:fs';
 import { resolve, join, extname, sep } from 'node:path';
 
 const root = resolve(process.argv[2] || '.');
 const port = Number(process.argv[3] || process.env.PORT || 8800);
+const extra = Object.fromEntries((process.env.MMC_HEADERS || '').split(';;').map((h) => h.split(/:\s*(.*)/s)).filter((h) => h[0] && h[1]).map(([k, v]) => [k.trim(), v.trim()]));
 const TYPES = {
     '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json',
     '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp',
@@ -26,7 +28,8 @@ createServer((req, res) => {
             'Content-Type': TYPES[extname(file).toLowerCase()] || 'application/octet-stream',
             'Content-Length': size,
             'Access-Control-Allow-Origin': '*',
-            'Cache-Control': 'no-store'
+            'Cache-Control': 'no-store',
+            ...extra
         });
         if (req.method === 'HEAD') return res.end();
         createReadStream(file).pipe(res);
