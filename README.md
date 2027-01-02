@@ -109,13 +109,28 @@ Then, invisibly to your code:
 
 Without `mmc-pack.json` your plugin still works, online only, and the harness warns about it.
 
-## Notice and settings
+## About page, notice and settings
 
+- `homepage`: the page about your plugin that the app links to as **About this plugin** (in Settings → Plugins, when
+  it's added, and with its notice). Put there what you want people to see: what it does, its licence, its source.
+  Without one, the app links to your plugin's own page, so make that page say what the plugin is when it's opened
+  directly (the plugin's script doesn't connect when the page isn't in a frame).
 - `notice: { title, text, licence?, url? }` in the manifest: shown to the user, with your download size, before your
-  plugin is first used (a licence they should know about, for example). It's asked once, and again only if the text
-  changes.
-- `settings: [...]`: preferences the app shows and stores for you (`boolean`, `choice`, `number`, `text`; at most 20).
-  See `types/mmc.d.ts` `PluginSetting`.
+  plugin is first used (a licence they should know about, for example); nothing is downloaded until they accept. It's
+  asked once, and again only if the title or text changes: then the update isn't used until they accept, and if they
+  don't, the app goes back to the version they accepted.
+- `settings: [...]`: preferences the app shows and stores for you (`boolean`, `choice`, `number`, `text`; at most 20;
+  see `types/mmc.d.ts` `PluginSetting`). Read them as `plugin.settings` (set before the first call), and hear changes
+  with `plugin.on('settingschange', (settings) => ...)`; a document converter's `open(file, { settings })` gets them
+  too, and the app reopens documents when they change. Each value always fits its setting (else it's the default).
+
+```js
+const plugin = MMC.documentConverter({
+  manifest: { ..., settings: [{ key: 'background', type: 'choice', label: 'Page background', default: 'white',
+    options: [{ value: 'white', label: 'White' }, { value: 'dark', label: 'Dark' }] }] },
+  async open(file, { settings }) { ... }            // or read plugin.settings when you draw
+});
+```
 
 ## Several interfaces in one plugin
 

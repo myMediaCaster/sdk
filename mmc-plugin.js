@@ -1,5 +1,5 @@
 /**
- * myMediaCaster plugin SDK: the plugin side. Version 1.2.0. MIT licence.
+ * myMediaCaster plugin SDK: the plugin side. Version 1.3.0. MIT licence.
  *
  * A plugin is a web page on its own site. The user adds it to myMediaCaster by its URL; the app loads it in a
  * sandboxed iframe and talks to it only through this SDK: methods (request/response), properties (get/set, with
@@ -13,8 +13,15 @@
  *     interface: 'mmc.document-converter/1',
  *     handles: { extensions: ['pdf'], mimeTypes: ['application/pdf'] },
  *     outputs: ['image/png'],
- *     description, author, license, homepage, icon (a URL relative to the page), category: 'document'
+ *     description, author, license, icon (a URL relative to the page), category: 'document',
+ *     homepage,   // the page about your plugin that the app links to ("About"); this page if you leave it out
+ *     settings: [{ key: 'background', type: 'choice', label: 'Page background', default: 'white',
+ *                  options: [{ value: 'white', label: 'White' }, { value: 'dark', label: 'Dark' }] }]
  *   };
+ *
+ * Settings: the app shows them in Settings → Plugins and keeps the user's choices. Read them as plugin.settings
+ * (filled in before the first call) and hear about changes with plugin.on('settingschange', (settings) => ...).
+ * A document converter's open(file, { settings }) gets them too; the app reopens documents when they change.
  *
  * Generic plugin:
  *
@@ -51,7 +58,7 @@
  * installfailed, updateavailable, updateprogress, updateready).
  */
 
-export const SDK_VERSION = '1.2.0';
+export const SDK_VERSION = '1.3.0';
 export const API_VERSION = 1;
 
 class PluginRuntime {
@@ -62,6 +69,7 @@ class PluginRuntime {
         this.interface = manifest.interface;
         this.methods = methods;
         this.props = { ...properties };
+        this.settings = settingValues(manifest.settings, {}); // defaults until the app sends the user's values
         this.onConnect = onConnect;
         this.port = null;
         this.host = null;
@@ -92,6 +100,7 @@ class PluginRuntime {
             // 'probe': the app only asks what we are (nothing is installed). 'run': install first, then take calls.
             // An older host (no mode) doesn't wait for installs: answer at once and install in the background.
             const mode = e.data.mode;
+            this.settings = settingValues(this.manifest.settings, e.data.settings);
             this.hostMode = mode === 'probe' || mode === 'run' ? mode : null;
             const start = mode === 'probe' ? this.describePack()
                 : mode === 'run' ? this.installPack()
@@ -222,6 +231,10 @@ class PluginRuntime {
                 }
                 return;
             }
+            case 'settings':
+                this.settings = settingValues(this.manifest.settings, msg.values);
+                this.emitLocal('settingschange', { ...this.settings });
+                return;
             case 'set': {
                 const before = this.props[msg.name];
                 this.props[msg.name] = msg.value;
@@ -247,7 +260,7 @@ class PluginRuntime {
         return this.props[name];
     }
 
-    /** Plugin-side events: 'propertychange' when the host sets a property. */
+    /** Plugin-side events: 'propertychange' when the host sets a property, 'settingschange' when the user changes a setting. */
     on(name, fn) {
         if (!this.listeners.has(name)) this.listeners.set(name, new Set());
         this.listeners.get(name).add(fn);
@@ -259,6 +272,22 @@ class PluginRuntime {
             try { fn(data); } catch (e) { console.error(e); }
         }
     }
+}
+
+/** Each declared setting's value: the app's, when it fits the setting, else the default. */
+function settingValues(declared, given) {
+    const out = {};
+    const v = given && typeof given === 'object' ? given : {};
+    for (const d of Array.isArray(declared) ? declared : []) {
+        if (!d || typeof d.key !== 'string') continue;
+        const x = v[d.key];
+        const ok = d.type === 'boolean' ? typeof x === 'boolean'
+            : d.type === 'choice' ? (d.options || []).some((o) => o && o.value === x)
+            : d.type === 'number' ? Number.isFinite(x) && !(x < d.min) && !(x > d.max)
+            : d.type === 'text' ? typeof x === 'string' : false;
+        out[d.key] = ok ? x : d.default;
+    }
+    return out;
 }
 
 /** The registration's worker once it is active. */
@@ -349,7 +378,8 @@ function documentConverter({ manifest, open, onConnect, pack } = {}) {
             async open(file) {
                 if (!(file instanceof Blob)) throw new Error('open() needs a File');
                 const d = await open(file, {
-                    progress: (loaded, total) => runtime.emit('progress', { file: file.name, loaded, total })
+                    progress: (loaded, total) => runtime.emit('progress', { file: file.name, loaded, total }),
+                    settings: { ...runtime.settings }
                 });
                 if (!d || !Number.isInteger(d.pageCount) || d.pageCount < 1) throw new Error('The converter returned no pages');
                 const id = next++;

@@ -4,7 +4,7 @@ import { MMC, fitBox, canvasToBlob } from './sdk/mmc-plugin.js';
 
 const BUILD_LABEL = 'A'; // change it and run pack.mjs again to make an update
 
-MMC.documentConverter({
+const plugin = MMC.documentConverter({
     manifest: {
         id: 'com.mymediacaster.test.packed',
         name: 'Packed test plugin',
@@ -32,11 +32,14 @@ MMC.documentConverter({
                 const { width, height, scale } = fitBox(W, H, box);
                 const c = new OffscreenCanvas(width, height);
                 const g = c.getContext('2d');
-                g.fillStyle = '#fff'; g.fillRect(0, 0, width, height);
+                // The settings as they are now (the app sends changes while the plugin runs).
+                const { background, bigText } = plugin.settings;
+                g.fillStyle = background === 'dark' ? '#222' : '#fff'; g.fillRect(0, 0, width, height);
                 g.scale(scale, scale);
-                g.fillStyle = '#222'; g.font = '28px sans-serif';
+                g.fillStyle = background === 'dark' ? '#eee' : '#222'; g.font = `${bigText ? 40 : 28}px sans-serif`;
                 g.fillText(`Build ${BUILD_LABEL}: ${text.slice(0, 40)}`, 40, 80);
                 g.fillText(`extra/data.bin: ${extra.byteLength} bytes`, 40, 140);
+                g.fillText(`Settings: ${background}${bigText ? ', big text' : ''}`, 40, 200);
                 return canvasToBlob(c, box.type);
             }
         };

@@ -29,7 +29,7 @@ const manifest = {
   description: 'Shows .docx files page by page.',
   author: 'Example Ltd',
   license: 'MIT',
-  homepage: 'https://github.com/example/docx-plugin',
+  homepage: 'https://example.github.io/docx-plugin/',  // the About link: what you want people to see
   icon: 'icon.svg'
 };
 MMC.documentConverter({ manifest, async open(file) { ... } });
@@ -44,7 +44,8 @@ MMC.documentConverter({ manifest, async open(file) { ... } });
 | `category` | no | `document` (pages: the app shows the PAGES tab) or `image` (a single picture). Default `document` |
 | `outputs` | no | The image types you can make: `image/png`, `image/webp`, `image/jpeg`. Default `["image/png"]`; the app asks for PNG when you list it |
 | `icon` | no | Relative to your page, and on your own origin (others are ignored) |
-| `description`, `author`, `license`, `homepage` | no | Shown to the user when they add the plugin (`homepage` must be https) |
+| `description`, `author`, `license` | no | Shown to the user in Settings → Plugins and when they add the plugin |
+| `homepage` | no | The page the app links to as **About this plugin** (https). Without it, your plugin's own page |
 | `notice` | no | `{ title, text, licence?, url? }`: shown with your download size before first use (text up to 600 characters) |
 | `settings` | no | Preferences the app shows and stores (see the README) |
 | `provides` | no | When the plugin implements more than one interface (see the README) |
@@ -60,7 +61,7 @@ The page must be on another site than the app. For development, `localhost` and 
 
 ## Methods
 
-The SDK's `MMC.documentConverter({ open })` implements all of these from your `open(file)`; you only write
+The SDK's `MMC.documentConverter({ open })` implements all of these from your `open(file, { settings, progress })`; you only write
 `open` and the `doc` it returns (see the README). The wire names, for reference:
 
 | Method | Returns | Notes |

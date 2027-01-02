@@ -16,11 +16,11 @@
  *
  * Protocol (API 1), all hidden behind the two SDK files:
  *   plugin -> parent (window.postMessage): {mmc:1, type:'hello', sdk, interface}, repeated until connected
- *   host -> plugin (to the plugin page's origin only): {mmc:1, type:'connect', api:1, host, mode}, with a MessagePort;
- *     mode 'probe' (only say what you are; install nothing) or 'run'
+ *   host -> plugin (to the plugin page's origin only): {mmc:1, type:'connect', api:1, host, mode, settings}, with a
+ *     MessagePort; mode 'probe' (only say what you are; install nothing) or 'run'; settings: the user's values
  *   then over the port only:
  *     host -> plugin: {t:'call', id, method, args} {t:'get', id, name} {t:'set', id, name, value} {t:'ping', id}
- *                     {t:'pack', id, cmd: 'update'|'revert'|'verify'}
+ *                     {t:'pack', id, cmd: 'update'|'revert'|'verify'} {t:'settings', values} (the user changed them)
  *     plugin -> host: {t:'ready', manifest, interface, methods, properties, sdk, pack} {t:'result', id, value}
  *                     {t:'error', id, message, code} {t:'event', name, data} {t:'prop', name, value} {t:'pong', id, memoryMB}
  *                     {t:'life', name, data}: installprogress, installed, installfailed, updateavailable, updateprogress,
@@ -29,6 +29,10 @@
  * Offline install (SDK 1.2): a plugin with an mmc-pack.json installs all its files on first use before it sends
  * 'ready'; while installprogress keeps arriving the start time-out waits. plugin.pack says what's installed;
  * plugin.update() downloads a waiting (big) update, plugin.revert() goes back to the previous build.
+ *
+ * Settings and notice (SDK 1.3): the app shows a manifest's settings, keeps the values (plugin.settings,
+ * plugin.setSettings) and sends them to the plugin. A plugin with a notice is used only once the user accepted that
+ * notice (plugin.acceptNotice); if an update changes it, the next call waits for the host's onNotice(plugin) answer.
  *
  * Security: what a plugin can and can't do
  *   - It must be on another site than the app (Chrome then gives it its own process, and it shares no storage or
@@ -51,7 +55,7 @@
  * Turning it off removes its iframe, which ends its process (it's on another site), and is remembered.
  */
 
-export const HOST_SDK_VERSION = '1.2.0';
+export const HOST_SDK_VERSION = '1.3.0';
 export const API_VERSION = 1;
 export const KNOWN_INTERFACES = ['mmc.document-converter/1', 'mmc.media-converter/1'];
 export const LIFECYCLE_EVENTS = ['installprogress', 'installed', 'installfailed', 'updateavailable', 'updateprogress', 'updateready'];
@@ -248,6 +252,29 @@ function checkSettings(list, errors) {
 }
 
 /** The entry of a manifest for one interface ({interface, category, handles, outputs}), or null. */
+/**
+ * The values to use for a manifest's settings: each stored value that still fits its setting, else the default.
+ * Unknown keys are dropped, so a new version of a plugin only ever gets values it declares.
+ */
+export function settingValues(manifest, stored) {
+    const out = {};
+    const v = stored && typeof stored === 'object' ? stored : {};
+    for (const d of (manifest && Array.isArray(manifest.settings) ? manifest.settings : [])) {
+        const x = v[d.key];
+        const ok = d.type === 'boolean' ? typeof x === 'boolean'
+            : d.type === 'choice' ? d.options.some((o) => o.value === x)
+            : d.type === 'number' ? Number.isFinite(x) && (d.min == null || x >= d.min) && (d.max == null || x <= d.max)
+            : typeof x === 'string' && x.length <= 200;
+        out[d.key] = ok ? x : d.default;
+    }
+    return out;
+}
+
+/** What the user agreed to, to tell a changed notice from the same one (title and text). */
+export function noticeKey(notice) {
+    return notice ? `${notice.title || ''}\n${notice.text}` : null;
+}
+
 export function providesOf(manifest, iface) {
     const list = manifest.provides && manifest.provides.length ? manifest.provides
         : [{ interface: manifest.interface, category: manifest.category, handles: manifest.handles, outputs: manifest.outputs }];
@@ -388,7 +415,8 @@ export class Plugin {
                 this.port.onmessage = (m) => this.receive(m.data, { resolve, fail });
                 this.port.start();
                 frame.contentWindow.postMessage({ mmc: API_VERSION, type: 'connect', api: API_VERSION, mode,
-                    host: { name: this.host.hostName, version: this.host.hostVersion } }, this.origin, [ch.port2]);
+                    host: { name: this.host.hostName, version: this.host.hostVersion },
+                    settings: this.manifest ? this.settings : {} }, this.origin, [ch.port2]);
             };
             const cleanup = () => { clearTimeout(timer); window.removeEventListener('message', onHello); };
             // While the first install makes progress, the start time-out waits.
@@ -418,7 +446,8 @@ export class Plugin {
                 }
                 this.handshake.cleanup();
                 this.abortStart = null;
-                const updated = this.manifest && manifest.version !== this.manifest.version;
+                // Any change (a new version, or the same version with a new homepage) is saved.
+                const updated = !this.manifest || JSON.stringify(manifest) !== JSON.stringify(this.manifest);
                 this.manifest = manifest;
                 this.methods = (Array.isArray(msg.methods) ? msg.methods : []).filter((x) => typeof x === 'string').slice(0, 100);
                 this.properties = msg.properties && typeof msg.properties === 'object' ? { ...msg.properties } : {};
@@ -429,7 +458,7 @@ export class Plugin {
                 this.lastPong = performance.now();
                 this.startHeartbeat();
                 this.setStatus('ready');
-                if (updated) this.host.saveManifest(this);
+                this.host.saveEntry(this, updated ? { manifest, pack: this.pack } : { pack: this.pack });
                 this.host.log(`[Plugins] ${manifest.name} ${manifest.version} ready (SDK ${this.sdkVersion}, ${this.origin})`);
                 handshake.resolve(this);
                 this.pump();
@@ -494,6 +523,8 @@ export class Plugin {
                 break;
             case 'installed':
                 data = { version: text(d.version, 30), build: text(d.build, 40), size: n(d.size) };
+                this.pack = { ...(this.pack || {}), state: 'installed', ...data };
+                this.host.saveEntry(this, { pack: this.pack });
                 break;
             case 'installfailed':
                 data = { reason: text(d.reason, 40) || 'failed', message: text(d.message, 300) };
@@ -531,6 +562,42 @@ export class Plugin {
     /** Checks that every file of the installed build is stored: {build, files, missing}. */
     verifyPack() {
         return this.request({ t: 'pack', cmd: 'verify' }, 60000);
+    }
+
+    /** The user's settings for this plugin (each one its stored value or its default). */
+    get settings() {
+        return settingValues(this.manifest, this.storedSettings);
+    }
+
+    /** Changes some settings: kept, sent to the plugin if it's running, and 'settingschange' fires. */
+    setSettings(values) {
+        this.storedSettings = settingValues(this.manifest, { ...this.settings, ...(values || {}) });
+        this.host.saveEntry(this, { settings: this.storedSettings });
+        if (this.status === 'ready' && this.port) this.port.postMessage({ t: 'settings', values: this.settings });
+        this.fire('settingschange', this.settings);
+        return this.settings;
+    }
+
+    /** True when the plugin has a notice the user hasn't accepted (never, or it changed in an update). */
+    needsNotice() {
+        return !!(this.manifest && this.manifest.notice) && noticeKey(this.manifest.notice) !== this.noticeAccepted;
+    }
+
+    /** The user accepted the plugin's current notice. */
+    acceptNotice() {
+        this.noticeAccepted = noticeKey(this.manifest && this.manifest.notice);
+        this.host.saveEntry(this, { notice: this.noticeAccepted });
+    }
+
+    /** Asks the host (once, however many calls wait) whether the user accepts a changed notice. */
+    askNotice() {
+        if (!this.noticeAsk) {
+            this.noticeAsk = Promise.resolve(this.host.onNotice(this)).then((ok) => {
+                if (ok) { this.acceptNotice(); return; }
+                throw new PluginError(`${this.name} wasn't used: its terms weren't accepted`, 'notice-declined');
+            }).finally(() => { this.noticeAsk = null; });
+        }
+        return this.noticeAsk;
     }
 
     /** A plugin's own event (e.g. 'progress'). */
@@ -581,6 +648,7 @@ export class Plugin {
     /** priority 'high' jumps the queue (what's on screen now, ahead of thumbnails). */
     async callWith({ timeoutMs, priority } = {}, method, ...args) {
         if (this.status !== 'ready') await this.start();
+        if (this.needsNotice() && this.host.onNotice) await this.askNotice();
         return new Promise((resolve, reject) => {
             const job = { kind: 'call', method, args, resolve, reject, timeoutMs: timeoutMs || this.host.limits.callTimeoutMs };
             if (priority === 'high') this.queue.unshift(job); else this.queue.push(job);
@@ -680,7 +748,7 @@ export class Plugin {
 
 export class PluginHost {
     constructor({ hostName = 'myMediaCaster', hostVersion = '', container = document.body, limits = {}, log = console.log,
-        onMisbehave = () => {}, onStatus = () => {}, onLifecycle = () => {}, storage = window.localStorage, storageKey = STORE_KEY } = {}) {
+        onMisbehave = () => {}, onStatus = () => {}, onLifecycle = () => {}, onNotice = null, storage = window.localStorage, storageKey = STORE_KEY } = {}) {
         this.hostName = hostName;
         this.hostVersion = hostVersion;
         this.container = container;
@@ -689,12 +757,13 @@ export class PluginHost {
         this.onMisbehave = onMisbehave;
         this.onStatus = onStatus;
         this.onLifecycle = onLifecycle;
+        this.onNotice = onNotice; // (plugin) => true|false: a changed notice, accepted or not. null: notices aren't asked
         this.storage = storage;
         this.storageKey = storageKey;
         this.plugins = new Map(); // id -> Plugin
     }
 
-    // ---- what's saved: [{url, manifest, disabled, reason}]
+    // ---- what's saved: [{url, manifest, disabled, reason, addedAt, settings, notice, pack}]
 
     saved() {
         try {
@@ -712,7 +781,12 @@ export class PluginHost {
     }
 
     saveManifest(plugin) {
-        this.write(this.saved().map((s) => (s.url === plugin.url ? { ...s, manifest: plugin.manifest } : s)));
+        this.saveEntry(plugin, { manifest: plugin.manifest });
+    }
+
+    /** Updates fields of a saved plugin (plugins that aren't saved, e.g. for this visit only, keep them in memory). */
+    saveEntry(plugin, fields) {
+        this.write(this.saved().map((s) => (s.url === plugin.url ? { ...s, ...fields } : s)));
     }
 
     /** The plugins added before. They aren't started until a file needs one. */
@@ -722,7 +796,7 @@ export class PluginHost {
                 const url = checkPluginUrl(s.url);
                 const { ok, manifest } = validateManifest(s.manifest, url);
                 if (!ok) continue;
-                this.register(url, manifest, s.disabled ? s.reason || 'turned off' : null);
+                this.register(url, manifest, s.disabled ? s.reason || 'turned off' : null, s);
             } catch (e) { this.log(`[Plugins] ${s.url}: ${e.message}`); }
         }
         return [...this.plugins.values()];
@@ -745,14 +819,18 @@ export class PluginHost {
     }
 
     /** Adds a probed plugin, enabled, and remembers it. A plugin with the same id is replaced. */
-    install(url, manifest) {
+    install(url, manifest, { noticeAccepted = false, pack = null } = {}) {
         url = checkPluginUrl(url);
+        // Replacing a plugin (same id or address) keeps the user's settings for it.
+        const before = this.saved().find((s) => s.url === url || (s.manifest && s.manifest.id === manifest.id)) || {};
         const old = this.plugins.get(manifest.id);
         if (old) this.uninstall(old.id);
         const list = this.saved().filter((s) => s.url !== url && !(s.manifest && s.manifest.id === manifest.id));
-        list.push({ url, manifest, disabled: false, reason: '', addedAt: Date.now() });
+        const entry = { url, manifest, disabled: false, reason: '', addedAt: Date.now(), settings: before.settings || {},
+            notice: noticeAccepted ? noticeKey(manifest.notice) : (before.notice || null), pack: cleanPack(pack) || before.pack || null };
+        list.push(entry);
         this.write(list);
-        return this.register(url, manifest, null);
+        return this.register(url, manifest, null, entry);
     }
 
     uninstall(id) {
@@ -764,10 +842,13 @@ export class PluginHost {
         this.onStatus(p);
     }
 
-    register(url, manifest, disabledReason) {
+    register(url, manifest, disabledReason, entry = {}) {
         const old = this.plugins.get(manifest.id);
         if (old) old.teardown();
         const plugin = new Plugin(this, url, manifest);
+        plugin.storedSettings = entry.settings && typeof entry.settings === 'object' ? entry.settings : {};
+        plugin.noticeAccepted = typeof entry.notice === 'string' ? entry.notice : null;
+        if (entry.pack) plugin.pack = cleanPack(entry.pack);
         if (disabledReason) { plugin.status = 'disabled'; plugin.reason = disabledReason; }
         this.plugins.set(manifest.id, plugin);
         this.onStatus(plugin);

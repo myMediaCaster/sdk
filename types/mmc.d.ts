@@ -1,4 +1,4 @@
-// Type definitions for the myMediaCaster plugin SDK 1.2 (mmc-plugin.js, mmc-host.js and mmc-sw.js).
+// Type definitions for the myMediaCaster plugin SDK 1.3 (mmc-plugin.js, mmc-host.js and mmc-sw.js).
 
 // ---------------------------------------------------------------- plugin side (mmc-plugin.js)
 
@@ -26,6 +26,8 @@ export interface ConverterDocument {
 export interface OpenHelpers {
     /** Reports progress while opening a large file (the 'progress' event). */
     progress(loaded: number, total: number): void;
+    /** The user's settings (manifest.settings), each its value or its default. */
+    settings: Record<string, boolean | string | number>;
 }
 
 export interface DocumentConverterSpec {
@@ -91,8 +93,12 @@ export interface PluginRuntime {
     /** Sets a property and tells the host. */
     set(name: string, value: unknown): void;
     get(name: string): unknown;
+    /** The user's settings (manifest.settings): set before the first call, each its value or its default. */
+    readonly settings: Record<string, boolean | string | number>;
     /** 'propertychange' when the host sets a property. */
     on(name: 'propertychange', fn: (e: { name: string; value: unknown; before: unknown }) => void): () => void;
+    /** 'settingschange' when the user changes a setting. */
+    on(name: 'settingschange', fn: (settings: Record<string, boolean | string | number>) => void): () => void;
 }
 
 export declare const MMC: {
@@ -150,6 +156,7 @@ export interface PluginManifest {
     description?: string;
     author?: string;
     license?: string;
+    /** The page the app links to as "About this plugin" (https). Without it, the plugin's own page. */
     homepage?: string;
     icon?: string;
     permissions?: string[];
@@ -226,13 +233,20 @@ export declare class Plugin {
     downloadUpdate(): Promise<{ build: string; version: string | null }>;
     /** Back to the build before the last update; the plugin restarts on its next call. */
     revert(): Promise<{ build: string; version: string | null }>;
+    /** The user's settings for it (each its stored value or its default). */
+    readonly settings: Record<string, boolean | string | number>;
+    /** Changes settings: kept, sent to the running plugin, and 'settingschange' fires. Returns the values now used. */
+    setSettings(values: Record<string, boolean | string | number>): Record<string, boolean | string | number>;
+    /** True when it has a notice the user hasn't accepted (never, or changed by an update). */
+    needsNotice(): boolean;
+    acceptNotice(): void;
     /** Whether every file of the installed build is stored. */
     verifyPack(): Promise<{ build: string | null; files: number; missing: string[] }>;
     call<T = unknown>(method: string, ...args: unknown[]): Promise<T>;
     callWith<T = unknown>(opts: { timeoutMs?: number; priority?: 'high' }, method: string, ...args: unknown[]): Promise<T>;
     get<T = unknown>(name: string): Promise<T>;
     set(name: string, value: unknown): Promise<unknown>;
-    on(event: 'status' | 'propertychange', fn: (data: any) => void): () => void;
+    on(event: 'status' | 'propertychange' | 'settingschange', fn: (data: any) => void): () => void;
     on<K extends keyof LifecycleEvents>(event: K, fn: (data: LifecycleEvents[K]) => void): () => void;
     /** One of the plugin's events, e.g. 'progress'. */
     onEvent(name: string, fn: (data: any) => void): () => void;
@@ -251,6 +265,11 @@ export declare class PluginHost {
         onStatus?: (plugin: Plugin) => void;
         /** Install and update events of every plugin. */
         onLifecycle?: <K extends keyof LifecycleEvents>(plugin: Plugin, name: K, data: LifecycleEvents[K]) => void;
+        /**
+         * An update changed a plugin's notice: resolve true if the user accepts it. Until then its calls wait; false
+         * fails them with code 'notice-declined'. Without onNotice, notices aren't asked.
+         */
+        onNotice?: (plugin: Plugin) => boolean | Promise<boolean>;
         storage?: Storage;
         storageKey?: string;
     });
@@ -260,11 +279,11 @@ export declare class PluginHost {
     load(): Plugin[];
     /** Loads a page in the sandbox and asks what it is. Nothing is saved or installed; pack gives the download size. */
     probe(url: string): Promise<{ url: string; origin: string; manifest: PluginManifest; sdk: string; methods: string[]; pack: PackState | null }>;
-    /** Adds a probed plugin, turned on, and saves it. */
-    install(url: string, manifest: PluginManifest): Plugin;
+    /** Adds a probed plugin, turned on, and saves it (a replaced plugin keeps its settings). */
+    install(url: string, manifest: PluginManifest, opts?: { noticeAccepted?: boolean; pack?: PackState | null }): Plugin;
     uninstall(id: string): void;
     /** Registers without saving (e.g. a dev plugin for one visit). */
-    register(url: string, manifest: PluginManifest, disabledReason?: string | null): Plugin;
+    register(url: string, manifest: PluginManifest, disabledReason?: string | null, entry?: { settings?: object; notice?: string | null; pack?: PackState | null }): Plugin;
     find(file: { name: string; type?: string }, iface?: string | null): Plugin | null;
     /** Enabled plugins with handles.fallback for an interface: ask them last, for files nothing else plays. */
     fallbacks(iface: string): Plugin[];
@@ -272,6 +291,10 @@ export declare class PluginHost {
 
 export declare const LIFECYCLE_EVENTS: Array<keyof LifecycleEvents>;
 /** A manifest's entry for one interface, or its first. */
+/** The values to use for a manifest's settings: stored ones that still fit, else the defaults. */
+export declare function settingValues(manifest: PluginManifest, stored?: Record<string, unknown>): Record<string, boolean | string | number>;
+/** Tells a changed notice from the one the user accepted. */
+export declare function noticeKey(notice: PluginNotice | null | undefined): string | null;
 export declare function providesOf(manifest: PluginManifest, iface?: string | null): Provides | null;
 
 export declare function validateManifest(manifest: unknown, pluginUrl: string): { ok: boolean; errors: string[]; manifest?: PluginManifest };
