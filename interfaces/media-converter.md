@@ -67,24 +67,27 @@ provides: [
 
 1. The user adds a file the app can't play itself. If its extension or MIME type is yours, or the app's own reader
    opened it but can't decode a track, the app calls `probe(file)` on an enabled media converter.
-2. To play it, the app calls `open(file, options)` with what the target (this device or the TV) plays, and gets the
+2. To play it, the app calls `openMedia(file, options)` with what the target (this device or the TV) plays, and gets the
    output codecs and the **segment list**.
 3. The app writes the HLS playlist from the segment list. Whenever the player asks for segment *n* (in order while it
    plays, anywhere after a seek), the app calls `readSegment(media, n)` and packs the packets into fMP4.
-4. `close(media)` when the file leaves the queue or another target takes over.
+4. `closeMedia(media)` when the file leaves the queue or another target takes over.
 
 The app asks for at most two segments at a time (usually the one playing and the next). Segments may be asked for in any
 order and more than once.
 
 ## Methods
 
+The names `openMedia` and `closeMedia` (not `open`/`close`) let one plugin also be a document converter, whose
+`open`/`close` mean something else.
+
 | Method | Returns | Notes |
 |---|---|---|
 | `probe(file: File)` | `ProbeResult` | Cheap: headers and index only. Throw `{code: 'unsupported'}` if it isn't yours, `{code: 'unreadable'}` if it's broken |
-| `open(file, options: OpenOptions)` | `OpenResult` | Get ready to make segments for one target. May take a few seconds on a file without an index (send `progress`) |
+| `openMedia(file, options: OpenOptions)` | `OpenResult` | Get ready to make segments for one target. May take a few seconds on a file without an index (send `progress`) |
 | `readSegment(media, index)` | `SegmentPackets` | Segment `index`, encoded. Must not depend on earlier calls: every segment starts with a key frame |
 | `frame(media, time, box)` | `Blob` (optional) | A picture at `time` seconds, as large as fits `{maxWidth, maxHeight}`, of `box.type` (`image/jpeg`, `image/webp`, `image/png`). For the queue thumbnail and the TV's poster |
-| `close(media)` | `true` | Free everything for that media |
+| `closeMedia(media)` | `true` | Free everything for that media |
 
 An unknown `media` is an error with `code: 'no-media'`; a segment that doesn't exist, `code: 'no-segment'`.
 
@@ -152,7 +155,8 @@ Segment rules:
 ```ts
 {
   video: Packet[],              // in decode order; the first is a key frame
-  audio: Packet[]
+  audio: Packet[],
+  stats?: object                // optional diagnostics (frames decoded, time taken …); the app only logs it
 }
 Packet = { timestamp: number, duration: number, key: boolean, data: ArrayBuffer }   // seconds, absolute
 ```
@@ -166,7 +170,7 @@ Packet = { timestamp: number, duration: number, key: boolean, data: ArrayBuffer 
 
 | Property | Type | |
 |---|---|---|
-| `openMedia` | number | Set by the SDK |
+| `mediaOpen` | number | How many media are open (set by the plugin) |
 
 ## Events
 

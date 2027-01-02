@@ -138,6 +138,20 @@ const plugin = MMC.documentConverter({
 manifest is shared, so users install and agree to your plugin once. `handles.fallback: true` also offers you files
 that nothing else in the app plays (asked last, and only once the user has agreed to your plugin).
 
+Use `MMC.plugin()` and merge the methods. `documentConverterMethods(open, () => plugin)` gives a document converter's
+methods from the same `open(file)` as `MMC.documentConverter()`; the media converter's are `openMedia` and `closeMedia`,
+so the names don't clash:
+
+```js
+import { MMC, documentConverterMethods } from './sdk/mmc-plugin.js';
+
+const plugin = MMC.plugin({
+    manifest,                          // its first provides entry is also the top-level interface
+    properties: { mediaOpen: 0, openDocuments: 0 },
+    methods: { probe, openMedia, readSegment, frame, closeMedia, ...documentConverterMethods(openImage, () => plugin) }
+});
+```
+
 ## Older versions of the app
 
 Your plugin updates the moment you publish it, but people may be on an older myMediaCaster for a while. The SDK

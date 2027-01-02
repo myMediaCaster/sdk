@@ -226,7 +226,7 @@
         check('Starts and connects', true, `${Math.round(performance.now() - t1)} ms${plugin.pack && plugin.pack.first ? ', first install included' : ''}`);
         const need = {
           'mmc.document-converter/1': ['open', 'pageSize', 'render', 'thumbnail', 'close'],
-          'mmc.media-converter/1': ['probe', 'open', 'readSegment', 'close']
+          'mmc.media-converter/1': ['probe', 'openMedia', 'readSegment', 'closeMedia']
         };
         for (const e of plugin.manifest.provides) {
           check(`Has the methods of ${e.interface}`, (need[e.interface] || []).every((x) => plugin.methods.includes(x)), plugin.methods.join(', '));
@@ -247,9 +247,18 @@
       }
     }
 
+    /** The interface (provides entry) that takes this file: by extension, else the first. */
+    function interfaceFor(file) {
+      const ext = (file.name.split('.').pop() || '').toLowerCase();
+      const list = plugin.manifest.provides || [plugin.manifest];
+      const e = list.find((x) => (x.handles.extensions || []).includes(ext)) || list[0];
+      return e.interface;
+    }
+
     async function openFile(file) {
       if (!plugin) return log('Load a plugin first');
-      if (!conv) return log('This harness page tries document converters; a media-converter page follows');
+      if (interfaceFor(file) === 'mmc.media-converter/1') return openMediaFile(file);
+      if (!conv) return log('This plugin has no document converter for this file');
       checks.splice(window.harness.loadChecks || checks.length); $('pages').innerHTML = ''; $('big').innerHTML = '';
       check(`Handles ${file.name}`, handlesFile(plugin.manifest, file), file.type || 'no MIME type');
       try {
@@ -281,6 +290,104 @@
         check('Thumbnails for every page', true, `${doc.pageCount} in ${Math.round(performance.now() - t0)} ms`);
       } catch (e) {
         check('Opens the file', false, e.message);
+        log(e.stack || e.message);
+      }
+    }
+
+    // ---------------------------------------------------------------- media converters (mmc.media-converter/1)
+    let media = null;
+    const TARGET = { video: ['avc1.640028', 'avc1.4d0028', 'avc1.42e01f'], audio: ['mp4a.40.2'], maxWidth: 1920, maxHeight: 1080, maxFrameRate: 60 };
+
+    /** Decodes a segment's packets with the browser's own decoders: proof the app could play them. */
+    async function decodeSegment(open, seg, canvas) {
+      const out = { frames: 0, samples: 0, errors: [] };
+      if (open.video && seg.video.length) {
+        let last = null;
+        const d = new VideoDecoder({ output: (f) => { out.frames++; if (last) last.close(); last = f; }, error: (e) => out.errors.push('video: ' + e.message) });
+        d.configure(open.video.config);
+        for (const p of seg.video) d.decode(new EncodedVideoChunk({ type: p.key ? 'key' : 'delta', timestamp: Math.round(p.timestamp * 1e6), duration: Math.round(p.duration * 1e6), data: p.data }));
+        await d.flush().catch((e) => out.errors.push('video flush: ' + e.message));
+        d.close();
+        if (last && canvas) { canvas.width = last.displayWidth; canvas.height = last.displayHeight; canvas.getContext('2d').drawImage(last, 0, 0); }
+        if (last) last.close();
+      }
+      if (open.audio && seg.audio.length) {
+        const d = new AudioDecoder({ output: (a) => { out.samples += a.numberOfFrames; a.close(); }, error: (e) => out.errors.push('audio: ' + e.message) });
+        d.configure(open.audio.config);
+        for (const p of seg.audio) d.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(p.timestamp * 1e6), duration: Math.round(p.duration * 1e6), data: p.data }));
+        await d.flush().catch((e) => out.errors.push('audio flush: ' + e.message));
+        d.close();
+      }
+      return out;
+    }
+
+    function checkPackets(seg, start, end, open) {
+      const v = seg.video, a = seg.audio, bad = [];
+      if (open.video) {
+        if (!v.length) bad.push('no video packets');
+        else {
+          if (!v[0].key) bad.push('the first video packet is not a key frame');
+          const ts = v.map((p) => p.timestamp);
+          if (Math.min(...ts) < start - 0.01 || Math.max(...ts) >= end + 0.01) bad.push(`video times ${Math.min(...ts).toFixed(3)}–${Math.max(...ts).toFixed(3)} outside ${start}–${end}`);
+        }
+      }
+      if (open.audio) {
+        if (!a.length) bad.push('no audio packets');
+        else if (a[0].timestamp < start - 0.05 || a[a.length - 1].timestamp >= end + 0.05) bad.push(`audio times ${a[0].timestamp.toFixed(3)}–${a[a.length - 1].timestamp.toFixed(3)} outside ${start}–${end}`);
+      }
+      return bad;
+    }
+
+    async function openMediaFile(file) {
+      checks.splice(window.harness.loadChecks || checks.length); $('pages').innerHTML = ''; $('big').innerHTML = '';
+      const res = window.harness.media = { file: file.name, segments: [] };
+      try {
+        if (media) { await plugin.call('closeMedia', media.media).catch(() => {}); media = null; }
+        let t0 = performance.now();
+        const info = await plugin.call('probe', file);
+        res.probe = info;
+        check('probe() says what\'s in the file', !!(info && typeof info.duration === 'number' && (info.video || (info.audios || []).length)),
+          `${info.container || '?'}, ${info.duration.toFixed(1)} s; ${info.video ? `${info.video.codec} ${info.video.width}×${info.video.height}${info.video.frameRate ? ` ${info.video.frameRate.toFixed(2)} fps` : ''}` : 'no video'}; `
+          + `${(info.audios || []).map((x) => `${x.codec} ${x.channels} ch ${x.sampleRate} Hz`).join(', ') || 'no audio'} (${Math.round(performance.now() - t0)} ms)`);
+        if (!info.playable) { check('playable', false, info.reason || 'not playable'); return; }
+        t0 = performance.now();
+        media = await plugin.call('openMedia', file, { target: TARGET });
+        res.open = { ...media, ms: Math.round(performance.now() - t0) };
+        const segs = media.segments;
+        check('openMedia() gives configs and segments', !!(segs.length >= 2 && segs.every((x, i) => !i || x > segs[i - 1]) && (!media.video || media.video.config) && (!media.audio || media.audio.config)),
+          `${segs.length - 1} segments in ${res.open.ms} ms; ${[media.video && media.video.description, media.audio && media.audio.description].filter(Boolean).join('; ')}`);
+        const canvas = document.createElement('canvas');
+        canvas.style.maxWidth = '100%';
+        $('big').append(canvas);
+        const count = segs.length - 1;
+        const order = [...new Set([0, 1, 2, Math.floor(count / 2), count - 1].filter((n) => n >= 0 && n < count))];
+        for (const n of order) {
+          t0 = performance.now();
+          const seg = await plugin.callWith({ timeoutMs: 120000 }, 'readSegment', media.media, n);
+          const ms = Math.round(performance.now() - t0);
+          const bad = checkPackets(seg, segs[n], segs[n + 1], media);
+          const dec = await decodeSegment(media, seg, n === 0 ? canvas : null);
+          const secs = segs[n + 1] - segs[n];
+          const audioSecs = media.audio ? dec.samples / media.audio.config.sampleRate : null;
+          // Audio fills each segment; only the last may end sooner (audio shorter than the video).
+          if (media.audio && (audioSecs > secs + 0.1 || (n < count - 1 && audioSecs < secs - 0.1))) bad.push(`audio lasts ${audioSecs.toFixed(3)} s, not ${secs.toFixed(3)} s`);
+          bad.push(...dec.errors);
+          if (seg.stats && seg.stats.configChanged) bad.push('the encoder config differs from openMedia()\'s (one init segment can\'t serve it)');
+          res.segments.push({ n, ms, seconds: secs, video: seg.video.length, audio: seg.audio.length, frames: dec.frames, audioSecs, bad, stats: seg.stats });
+          check(`Segment ${n + 1} of ${count} (${segs[n].toFixed(1)}–${segs[n + 1].toFixed(1)} s) decodes`, !bad.length,
+            `${ms} ms${seg.stats && seg.stats.ms ? ` (made in ${seg.stats.ms} ms, ${(secs * 1000 / seg.stats.ms).toFixed(1)}× real time)` : ''}; ${seg.video.length} video packets → ${dec.frames} frames, ${seg.audio.length} audio packets${audioSecs != null ? ` → ${audioSecs.toFixed(3)} s` : ''}${bad.length ? '; ' + bad.join('; ') : ''}`);
+        }
+        const badSeg = await plugin.call('readSegment', media.media, count + 3).then(() => false, (e) => e.code === 'no-segment');
+        check('A segment that doesn\'t exist is an error', badSeg);
+        if (info.video) {
+          t0 = performance.now();
+          const pic = await plugin.call('frame', media.media, info.duration / 2, { maxWidth: 480, maxHeight: 480 });
+          const bmp = await createImageBitmap(pic);
+          check('frame() gives a picture', bmp.width > 0 && bmp.width <= 480 && bmp.height <= 480, `${bmp.width}×${bmp.height} ${pic.type} in ${Math.round(performance.now() - t0)} ms`);
+          const img = document.createElement('img'); img.src = URL.createObjectURL(pic); img.alt = 'Frame'; $('big').append(img);
+        }
+      } catch (e) {
+        check('Plays the file', false, `${e.code || ''} ${e.message}`);
         log(e.stack || e.message);
       }
     }

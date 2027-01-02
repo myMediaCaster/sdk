@@ -1,8 +1,8 @@
 {
  "pack": 1,
- "build": "dc891bd151d9e954",
+ "build": "0dce1a184be167c4",
  "version": "1.0.0",
- "total": 1072415,
+ "total": 1072897,
  "files": [
   {
    "path": "extra/data.bin",
@@ -21,8 +21,8 @@
   },
   {
    "path": "sdk/mmc-plugin.js",
-   "size": 21226,
-   "hash": "837b2d93010123711d4777f49b9a082d9642e90945837fa671a32656983cd175"
+   "size": 21708,
+   "hash": "c074665d23f9e0be3a9b139359062acf280ae04fdec6b4b06f9179dca4d423d4"
   }
  ]
 }

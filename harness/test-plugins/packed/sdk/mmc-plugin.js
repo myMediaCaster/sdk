@@ -1,5 +1,5 @@
 /**
- * myMediaCaster plugin SDK: the plugin side. Version 1.3.0. MIT licence.
+ * myMediaCaster plugin SDK: the plugin side. Version 1.4.0. MIT licence.
  *
  * A plugin is a web page on its own site. The user adds it to myMediaCaster by its URL; the app loads it in a
  * sandboxed iframe and talks to it only through this SDK: methods (request/response), properties (get/set, with
@@ -58,7 +58,7 @@
  * installfailed, updateavailable, updateprogress, updateready).
  */
 
-export const SDK_VERSION = '1.3.0';
+export const SDK_VERSION = '1.4.0';
 export const API_VERSION = 1;
 
 class PluginRuntime {
@@ -352,11 +352,13 @@ export async function canvasToBlob(canvas, type = 'image/png', quality = 0.92) {
 }
 
 /**
- * The document converter interface (mmc.document-converter/1) on top of a simple open(file) -> doc.
- * The SDK keeps the open documents, numbers them, checks arguments and closes them.
+ * The methods of the document converter interface (mmc.document-converter/1) on top of a simple open(file) -> doc.
+ * The SDK keeps the open documents, numbers them, checks arguments and closes them. runtime() gives the plugin
+ * (for settings, progress events and the openDocuments property). A plugin with several interfaces (provides)
+ * merges these with its other methods in MMC.plugin({ methods }).
  */
-function documentConverter({ manifest, open, onConnect, pack } = {}) {
-    if (typeof open !== 'function') throw new Error('MMC.documentConverter: give an open(file) function');
+export function documentConverterMethods(open, runtime) {
+    if (typeof open !== 'function') throw new Error('documentConverterMethods: give an open(file) function');
     const docs = new Map();
     let next = 1;
     const docOf = (id) => {
@@ -368,48 +370,56 @@ function documentConverter({ manifest, open, onConnect, pack } = {}) {
         if (!Number.isInteger(i) || i < 0 || i >= d.pageCount) throw Object.assign(new Error(`No page ${i}`), { code: 'no-page' });
         return i;
     };
+    return {
+        async open(file) {
+            if (!(file instanceof Blob)) throw new Error('open() needs a File');
+            const r = runtime();
+            const d = await open(file, {
+                progress: (loaded, total) => r.emit('progress', { file: file.name, loaded, total }),
+                settings: { ...r.settings }
+            });
+            if (!d || !Number.isInteger(d.pageCount) || d.pageCount < 1) throw new Error('The converter returned no pages');
+            const id = next++;
+            docs.set(id, d);
+            r.set('openDocuments', docs.size);
+            return { doc: id, pageCount: d.pageCount, title: d.title || null };
+        },
+        async pageSize(id, i) {
+            const d = docOf(id);
+            const s = await d.pageSize(pageOf(d, i));
+            return { width: s.width, height: s.height };
+        },
+        async render(id, i, opts = {}) {
+            const d = docOf(id);
+            return d.render(pageOf(d, i), { maxWidth: 1920, maxHeight: 1920, type: 'image/png', ...opts });
+        },
+        async thumbnail(id, i, opts = {}) {
+            const d = docOf(id);
+            const box = { maxWidth: 240, maxHeight: 320, type: 'image/png', ...opts };
+            return d.thumbnail ? d.thumbnail(pageOf(d, i), box) : d.render(pageOf(d, i), box);
+        },
+        async close(id) {
+            const d = docs.get(id);
+            if (!d) return false;
+            docs.delete(id);
+            runtime().set('openDocuments', docs.size);
+            if (d.close) await d.close();
+            return true;
+        }
+    };
+}
+
+/** A plugin that is only a document converter: give its manifest and open(file); the SDK does the rest. */
+function documentConverter({ manifest, open, onConnect, pack } = {}) {
+    if (typeof open !== 'function') throw new Error('MMC.documentConverter: give an open(file) function');
     if (manifest && manifest.interface && manifest.interface !== 'mmc.document-converter/1') throw new Error('MMC.documentConverter: the manifest\'s interface must be mmc.document-converter/1');
-    const runtime = new PluginRuntime({
+    let runtime = null;
+    runtime = new PluginRuntime({
         manifest: { category: 'document', ...manifest, interface: 'mmc.document-converter/1' },
         properties: { openDocuments: 0 },
         onConnect,
         pack,
-        methods: {
-            async open(file) {
-                if (!(file instanceof Blob)) throw new Error('open() needs a File');
-                const d = await open(file, {
-                    progress: (loaded, total) => runtime.emit('progress', { file: file.name, loaded, total }),
-                    settings: { ...runtime.settings }
-                });
-                if (!d || !Number.isInteger(d.pageCount) || d.pageCount < 1) throw new Error('The converter returned no pages');
-                const id = next++;
-                docs.set(id, d);
-                runtime.set('openDocuments', docs.size);
-                return { doc: id, pageCount: d.pageCount, title: d.title || null };
-            },
-            async pageSize(id, i) {
-                const d = docOf(id);
-                const s = await d.pageSize(pageOf(d, i));
-                return { width: s.width, height: s.height };
-            },
-            async render(id, i, opts = {}) {
-                const d = docOf(id);
-                return d.render(pageOf(d, i), { maxWidth: 1920, maxHeight: 1920, type: 'image/png', ...opts });
-            },
-            async thumbnail(id, i, opts = {}) {
-                const d = docOf(id);
-                const box = { maxWidth: 240, maxHeight: 320, type: 'image/png', ...opts };
-                return d.thumbnail ? d.thumbnail(pageOf(d, i), box) : d.render(pageOf(d, i), box);
-            },
-            async close(id) {
-                const d = docs.get(id);
-                if (!d) return false;
-                docs.delete(id);
-                runtime.set('openDocuments', docs.size);
-                if (d.close) await d.close();
-                return true;
-            }
-        }
+        methods: documentConverterMethods(open, () => runtime)
     });
     return runtime;
 }
@@ -418,6 +428,7 @@ export const MMC = {
     version: SDK_VERSION,
     plugin: (spec) => new PluginRuntime(spec),
     documentConverter,
+    documentConverterMethods,
     fitBox,
     canvasToBlob
 };

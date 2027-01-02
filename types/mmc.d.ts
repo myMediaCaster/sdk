@@ -1,4 +1,4 @@
-// Type definitions for the myMediaCaster plugin SDK 1.3 (mmc-plugin.js, mmc-host.js and mmc-sw.js).
+// Type definitions for the myMediaCaster plugin SDK 1.4 (mmc-plugin.js, mmc-host.js and mmc-sw.js).
 
 // ---------------------------------------------------------------- plugin side (mmc-plugin.js)
 
@@ -81,10 +81,10 @@ export interface SegmentPackets { video: MediaPacket[]; audio: MediaPacket[] }
 /** The methods a mmc.media-converter/1 plugin implements (with MMC.plugin). */
 export interface MediaConverterMethods {
     probe(file: File): Promise<MediaProbeResult>;
-    open(file: File, options: MediaOpenOptions): Promise<MediaOpenResult>;
+    openMedia(file: File, options: MediaOpenOptions): Promise<MediaOpenResult>;
     readSegment(media: number, index: number): Promise<SegmentPackets>;
     frame?(media: number, time: number, box: RenderBox): Promise<Blob>;
-    close(media: number): Promise<boolean>;
+    closeMedia(media: number): Promise<boolean>;
 }
 
 export interface PluginRuntime {
@@ -105,6 +105,8 @@ export declare const MMC: {
     version: string;
     plugin(spec: PluginSpec): PluginRuntime;
     documentConverter(spec: DocumentConverterSpec): PluginRuntime;
+    /** The document converter's methods (open, pageSize, render, thumbnail, close) for MMC.plugin({ methods }). */
+    documentConverterMethods(open: DocumentConverterSpec['open'], runtime: () => PluginRuntime): Record<string, (...args: any[]) => Promise<any>>;
     fitBox(width: number, height: number, box: { maxWidth?: number; maxHeight?: number }): { width: number; height: number; scale: number };
     canvasToBlob(canvas: HTMLCanvasElement | OffscreenCanvas, type?: string, quality?: number): Promise<Blob>;
 };
