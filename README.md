@@ -96,6 +96,8 @@ Add a `.txt` file and press Cast: the pages show on the TV.
 2. Before each publish, run `node path/to/sdk/tools/pack.mjs <your folder> --version 1.0.0`. It writes
    `mmc-pack.json`: every file with its size and hash. Files listed in `.mmcpackignore` (one path, folder/ or `*.ext`
    per line) and dot files are left out. `--check` fails if the list is out of date (for CI).
+3. If you use git on Windows, add a `.gitattributes` with the line `* -text`, so git doesn't change line endings:
+   the hashes must match the bytes your site serves (`pack.mjs` warns when they might not).
 
 Then, invisibly to your code:
 - **First use:** every file in the list is downloaded and stored, including ones you only load later (workers, WASM,

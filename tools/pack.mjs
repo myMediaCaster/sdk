@@ -10,6 +10,7 @@
 // --version  the plugin's version, shown to users with updates (else package.json's, if there is one)
 // --check    don't write: exit 1 if mmc-pack.json is missing or out of date (for CI)
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join, relative, sep, resolve } from 'node:path';
 
@@ -48,6 +49,19 @@ const files = walk(folder).map((path) => {
     return { path, size: bytes.length, hash: createHash('sha256').update(bytes).digest('hex') };
 });
 if (!files.some((f) => f.path === 'index.html')) console.warn('warning: there is no index.html in the folder');
+// Git may change line endings between this folder and what your host serves (core.autocrlf on Windows). Then the
+// hashes here don't match the served files and installs fail. '* -text' in .gitattributes keeps files byte for byte.
+try {
+    const git = (...a) => execFileSync('git', ['-C', folder, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (git('rev-parse', '--is-inside-work-tree') === 'true') {
+        const autocrlf = (() => { try { return git('config', '--get', 'core.autocrlf'); } catch (e) { return ''; } })();
+        const attr = git('check-attr', 'text', '--', 'index.html');
+        if (/^(true|input)$/.test(autocrlf) && !/: text: unset$/.test(attr)) {
+            console.warn('warning: git converts line endings here (core.autocrlf), so served files may not match mmc-pack.json.\n'
+                + '         Add a .gitattributes with the line "* -text" to the repository.');
+        }
+    }
+} catch (e) { /* not a git repository */ }
 if (!existsSync(join(folder, 'mmc-sw.js'))) console.warn('warning: mmc-sw.js is missing: copy it from the SDK next to index.html, or the plugin only works online');
 
 let version = opt('--version');

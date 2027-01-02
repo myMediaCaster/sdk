@@ -1,0 +1,2 @@
+# Keep every file byte for byte as committed: mmc-pack.json hashes must match what the server sends.
+* -text
