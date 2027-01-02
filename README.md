@@ -1,6 +1,6 @@
 # myMediaCaster plugin SDK
 
-Plugins let [myMediaCaster](https://staging.mymediacaster.com/) open more kinds of files. A plugin is a small web page
+Plugins let [myMediaCaster](https://mymediacaster.com/) open more kinds of files. A plugin is a small web page
 on **its own website**. The app loads it in a sandboxed, hidden frame and talks to it through this SDK: **methods**,
 **properties** and **events**. You never touch `postMessage`.
 
